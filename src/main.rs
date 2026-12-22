@@ -22,7 +22,9 @@ use auto_lean::lean::guard;
 use auto_lean::lean::{
     AuditOutcome, LeanDiagnostic, LeanOutput, LeanRunner, Severity, Spec, Target, Violation,
 };
-use auto_lean::translator::{SourceLanguage, SpecProblem, TranslateEvent, Translation, Translator};
+use auto_lean::translator::{
+    Compared, Comparison, SourceLanguage, SpecProblem, TranslateEvent, Translation, Translator,
+};
 
 /// Environment variable naming the script the `mock` provider replays.
 const MOCK_SCRIPT_ENV: &str = "AUTO_LEAN_MOCK_SCRIPT";
@@ -89,6 +91,10 @@ enum Command {
         /// Stop after generating the Lean spec (theorems still end in `sorry`)
         #[arg(long)]
         spec_only: bool,
+        /// Do not run the source code. By default, its functions are called with up
+        /// to 100 inputs each to check that the Lean model returns the same results
+        #[arg(long)]
+        no_run: bool,
         #[command(flatten)]
         options: ProverOptions,
     },
@@ -164,8 +170,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::ProveCode {
             path,
             spec_only,
+            no_run,
             options,
-        } => app.prove_code(&path, spec_only, &options).await,
+        } => app.prove_code(&path, spec_only, no_run, &options).await,
     }
 }
 
@@ -434,7 +441,7 @@ impl App {
                 self.on_solve_event(event, options.max_iters)
             })
             .await?;
-        self.finish(&report, started.elapsed(), options)
+        self.finish(&report, None, started.elapsed(), options)
     }
 
     // -- prove-code ---------------------------------------------------------
@@ -443,6 +450,7 @@ impl App {
         &self,
         path: &Path,
         spec_only: bool,
+        no_run: bool,
         options: &ProverOptions,
     ) -> Result<ExitCode> {
         let language = SourceLanguage::from_path(path)?;
@@ -462,6 +470,7 @@ impl App {
         section("Translating to Lean 4");
         let translation = Translator::new(llm.as_ref(), &self.runner)
             .with_lean_version(Some(lean_version.clone()))
+            .with_comparison(!no_run)
             .translate(
                 &source,
                 language,
@@ -472,11 +481,12 @@ impl App {
             )
             .await?;
         show_spec(&translation);
+        let scope = describe_comparison(translation.comparison.as_ref());
 
         if spec_only {
             emit(&translation.spec, options.out.as_deref(), "spec")?;
             eprintln!(
-                "\n{} for {}; run without --spec-only to prove it",
+                "\n{} for {}; run without --spec-only to prove it\n{scope}",
                 green("SPEC READY").bold(),
                 count(translation.targets.len(), "theorem")
             );
@@ -497,7 +507,7 @@ impl App {
                 self.on_solve_event(event, options.max_iters);
             })
             .await?;
-        self.finish(&report, started.elapsed(), options)
+        self.finish(&report, Some(&scope), started.elapsed(), options)
     }
 
     // -- progress -----------------------------------------------------------
@@ -518,7 +528,11 @@ impl App {
                 eprintln!("reply in {:.1}s", elapsed.as_secs_f64());
             }
             TranslateEvent::Rejected { problem, .. } => {
-                step("spec", false, problem_headline(problem));
+                let checked = match problem {
+                    SpecProblem::Differs(_) => "model",
+                    _ => "spec",
+                };
+                step(checked, false, problem_headline(problem));
                 for line in self.problem_details(problem) {
                     detail(line);
                 }
@@ -534,6 +548,37 @@ impl App {
                     lean_time.as_secs_f64()
                 ),
             ),
+            TranslateEvent::Compared { comparison, .. } => {
+                if comparison.functions.is_empty() {
+                    log(
+                        "model",
+                        yellow("?"),
+                        "not compared: the file has no function",
+                    );
+                }
+                for function in &comparison.functions {
+                    let name = &function.name;
+                    match &function.result {
+                        Compared::Agrees { inputs, notes } => {
+                            let inputs = count(*inputs, "input");
+                            step(
+                                "model",
+                                true,
+                                format!("does what `{name}` does on {inputs}"),
+                            );
+                            notes.iter().for_each(detail);
+                        }
+                        Compared::NotCompared(reason) => {
+                            let mark = yellow("?");
+                            log(
+                                "model",
+                                mark,
+                                format!("not compared with `{name}`: {reason}"),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -557,6 +602,9 @@ impl App {
                 } else {
                     errors
                 }
+            }
+            SpecProblem::Differs(mismatches) => {
+                mismatches.iter().map(ToString::to_string).collect()
             }
             SpecProblem::NoCode | SpecProblem::Timeout(_) => Vec::new(),
         }
@@ -665,6 +713,7 @@ impl App {
     fn finish(
         &self,
         report: &SolveReport,
+        scope: Option<&str>,
         elapsed: Duration,
         options: &ProverOptions,
     ) -> Result<ExitCode> {
@@ -678,6 +727,9 @@ impl App {
                 green("VERIFIED").bold(),
                 describe_targets(&report.targets)
             );
+            if let Some(scope) = scope {
+                eprintln!("{scope}");
+            }
             emit(proof, options.out.as_deref(), "verified proof")?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -856,6 +908,41 @@ fn describe_targets(targets: &[Target]) -> String {
     }
 }
 
+/// What the theorems have to do with the source code.
+fn describe_comparison(comparison: Option<&Comparison>) -> String {
+    let Some(comparison) = comparison else {
+        return "The theorems are about the Lean model, which was not compared with the code (--no-run)."
+            .to_string();
+    };
+    let mut agreed = Vec::new();
+    let mut unknown = Vec::new();
+    for function in &comparison.functions {
+        match function.result {
+            Compared::Agrees { inputs, .. } => agreed.push(inputs),
+            Compared::NotCompared(_) => unknown.push(format!("`{}`", function.name)),
+        }
+    }
+    match (agreed.iter().min(), unknown.is_empty()) {
+        (Some(inputs), true) => format!(
+            "The theorems are about the Lean model, which returned the same as the code on {}{} (tested, not proven).",
+            count(*inputs, "input"),
+            if agreed.len() > 1 {
+                " or more per function"
+            } else {
+                ""
+            }
+        ),
+        (None, true) => {
+            "The theorems are about the Lean model; no function was found to compare it with."
+                .to_string()
+        }
+        _ => format!(
+            "The theorems are about the Lean model, which could not be compared with {}.",
+            unknown.join(", ")
+        ),
+    }
+}
+
 fn problem_headline(problem: &SpecProblem) -> String {
     match problem {
         SpecProblem::NoCode => "the reply contained no Lean code".to_string(),
@@ -867,6 +954,7 @@ fn problem_headline(problem: &SpecProblem) -> String {
             count(diagnostics.iter().filter(|d| d.is_error()).count(), "error")
         ),
         SpecProblem::Timeout(_) => problem.summary(),
+        SpecProblem::Differs(_) => "the model does not do what the code does".to_string(),
     }
 }
 
@@ -893,6 +981,10 @@ fn section(title: &str) {
 /// One line of the per-iteration log: `      guard  ✓ ...`.
 fn step(name: &str, passed: bool, message: impl Display) {
     let mark = if passed { green("✓") } else { red("✗") };
+    log(name, mark, message);
+}
+
+fn log(name: &str, mark: impl Display, message: impl Display) {
     eprintln!("      {name:<6} {mark} {message}");
 }
 
@@ -921,6 +1013,7 @@ mod tests {
     use super::*;
     use auto_lean::agent::llm::{DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL};
     use auto_lean::lean::{LEAN_BIN_ENV, STANDARD_AXIOMS};
+    use auto_lean::translator::ComparedFunction;
     use clap::CommandFactory;
 
     #[test]
@@ -983,12 +1076,16 @@ mod tests {
         let cli =
             Cli::try_parse_from(["auto-lean", "prove-code", "pricing.py", "--spec-only"]).unwrap();
         let Command::ProveCode {
-            spec_only, options, ..
+            spec_only,
+            no_run,
+            options,
+            ..
         } = cli.command
         else {
             panic!("expected prove-code");
         };
         assert!(spec_only);
+        assert!(!no_run, "the model is compared with the code by default");
         assert_eq!(options.max_iters, DEFAULT_MAX_ITERS);
         assert!(options.provider == ProviderKind::Anthropic);
         assert!(!options.no_axiom_audit);
@@ -1064,5 +1161,40 @@ mod tests {
         );
         assert_eq!(concise_version("something else\n"), "something else");
         assert!(STANDARD_AXIOMS.contains(&"propext"));
+    }
+
+    #[test]
+    fn a_verdict_says_how_far_the_model_was_compared() {
+        let agrees = |name: &str, inputs| ComparedFunction {
+            name: name.into(),
+            result: Compared::Agrees {
+                inputs,
+                notes: Vec::new(),
+            },
+        };
+        let unknown = |name: &str| ComparedFunction {
+            name: name.into(),
+            result: Compared::NotCompared("it is generic".into()),
+        };
+        for (functions, expected) in [
+            (
+                vec![agrees("a", 100)],
+                "which returned the same as the code on 100 inputs (tested, not proven).",
+            ),
+            (
+                vec![agrees("a", 100), agrees("b", 7)],
+                "which returned the same as the code on 7 inputs or more per function (tested, not proven).",
+            ),
+            // One that agrees must not hide one that could not be checked.
+            (
+                vec![agrees("a", 100), unknown("b"), unknown("c")],
+                "which could not be compared with `b`, `c`.",
+            ),
+            (vec![], "no function was found to compare it with."),
+        ] {
+            let described = describe_comparison(Some(&Comparison { functions }));
+            assert!(described.ends_with(expected), "{described}");
+        }
+        assert!(describe_comparison(None).contains("not compared with the code (--no-run)"));
     }
 }

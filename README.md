@@ -10,16 +10,20 @@ compiles the rest with your local `lean`, and feeds the compiler's exact
 diagnostics back until the proof checks or the attempts run out. Nothing counts
 as proven until Lean's kernel has accepted it on your machine.
 
+Your Python or Rust code stays as it is. The language model writes a Lean version
+of it, and `auto-lean` checks that version against your code by running both on
+the same inputs.
+
 Licensed under the [MIT License](LICENSE).
 
 | Command | What it does |
 | --- | --- |
 | `auto-lean solve <file.lean>` | **Mode 1.** Fills in every `sorry` of a Lean file. |
-| `auto-lean prove-code <file.py\|file.rs>` | **Mode 2.** Translates a pure function into a faithful Lean 4 model with 2–3 invariants, then proves them with the same loop. |
+| `auto-lean prove-code <file.py\|file.rs>` | **Mode 2.** Translates a pure function into a Lean 4 model with 2–3 invariants, checks on up to 100 inputs that the model returns what your code returns, then proves the invariants with the same loop. |
 | `auto-lean verify <file.lean>` | Runs the anti-cheat guard and `lean` on a file and reports the result. |
 
 No Mathlib and no Lake project are needed. The examples use only Lean's core
-library and compile in about a quarter of a second.
+library and compile in about a second or less.
 
 ## It finds the overflow
 
@@ -58,13 +62,18 @@ pub fn midpoint(lo: u32, hi: u32) -> u32 {
 $ auto-lean prove-code examples/midpoint_bug.rs \
     --provider mock --max-iters 3
 [...]
+Translating to Lean 4
+[1/3] asking the model ... reply in 0.0s
+      spec   ✓ 2 theorems, type-checks in 1.05s
+      model  ✓ does what `midpoint` does on 100 inputs
+[...]
 Proving
 [1/3] asking the model ... reply in 0.0s
       guard  ✓ original statements intact, [...]
-      lean   ✗ 1 error in 0.29s
+      lean   ✗ 1 error in 0.98s
                13:2 omega could not prove the goal:
 [...]
-NOT VERIFIED no accepted proof after 3 iterations (2.9s)
+NOT VERIFIED no accepted proof after 3 iterations (5.8s)
 
 Closest attempt (iteration 3):
   ✗ theorem `midpoint_ge_lo`: not proven
@@ -91,13 +100,19 @@ $ echo $?
 $ auto-lean prove-code examples/midpoint_fixed.rs \
     --provider mock
 [...]
+Translating to Lean 4
+[1/3] asking the model ... reply in 0.0s
+      spec   ✓ 2 theorems, type-checks in 1.05s
+      model  ✓ does what `midpoint` does on 100 inputs
+[...]
 Proving
 [1/5] asking the model ... reply in 0.0s
       guard  ✓ original statements intact, [...]
-      lean   ✓ exit code 0 in 0.35s
+      lean   ✓ exit code 0 in 1.13s
       axioms ✓ only standard axioms (propext, Quot.sound)
 
-VERIFIED 2 theorems (midpoint_ge_lo, midpoint_le_hi) in 1 iteration (0.9s)
+VERIFIED 2 theorems (midpoint_ge_lo, midpoint_le_hi) in 1 iteration (5.2s)
+The theorems are about the Lean model, which [...] (tested, not proven).
 $ echo $?
 0
 ```
@@ -119,7 +134,10 @@ theorem midpoint_le_hi (lo hi : UInt32) (h : lo ≤ hi) : midpoint lo hi ≤ hi 
 For the buggy version Lean accepts the upper bound and rejects the lower one,
 and its own counterexample needs `a + b ≥ 4294967296`: the sum has to overflow.
 Indeed `midpoint 2147483648 2147483648 = 0`. Had `u32` been translated to `Nat`,
-`omega` would have proven the buggy function correct.
+`omega` would have proven the buggy function correct. The same goes for a
+translation that quietly repairs the formula, which is why
+[the Lean model is compared with your code](#the-model-has-to-do-what-the-code-does-mode-2)
+first.
 
 > The transcripts are real output, recorded with the bundled replay provider
 > (`AUTO_LEAN_MOCK_SCRIPT` set to the matching file in `tests/fixtures/`) so that
@@ -139,6 +157,8 @@ Prerequisites:
   ```
 
 - **Rust** 1.85 or newer, to build the tool.
+- For `prove-code`, the language your code is written in: `rustc`, or Python 3.8
+  or newer. Without it, the Lean model cannot be compared with your code.
 - Access to a model: an Anthropic or OpenAI API key, a Microsoft Foundry
   resource, or a local OpenAI-compatible server.
 
@@ -160,6 +180,7 @@ auto-lean verify demo.proved.lean --spec examples/demo.lean
 # Mode 2: verify a Python or Rust function
 auto-lean prove-code examples/pricing.py
 auto-lean prove-code examples/pricing.py --spec-only     # stop after the Lean spec
+auto-lean prove-code examples/pricing.py --no-run        # do not run the Python code
 auto-lean prove-code examples/midpoint_fixed.rs --provider openai --model gpt-6.2-sol
 
 # Any provider works for either mode, e.g. a deployment in Microsoft Foundry
@@ -186,11 +207,14 @@ same report for scripts.
 | `--out <path>` | stdout | Where to write the verified file |
 | `--no-axiom-audit` | off | Skip the final `#print axioms` check |
 
-### `auto-lean prove-code <path> [--spec-only] [options]`
+### `auto-lean prove-code <path> [--spec-only] [--no-run] [options]`
 
 Detects the language from the extension (`.py` or `.rs`), generates the Lean
-model and invariants, validates that spec in Lean, and runs the `solve` loop on
-it. Takes the same options as `solve`; `--spec-only` stops after the spec.
+model and invariants, validates that spec in Lean, compares the Lean model with
+your code, and runs the `solve` loop on the invariants. Takes the same options as
+`solve`. `--spec-only` stops before the proofs. `--no-run` skips the comparison,
+which runs the functions of your file; see
+[below](#the-model-has-to-do-what-the-code-does-mode-2).
 
 Global options: `--lean-bin <path>`, `--timeout <secs>` (per Lean run, default
 30) and `-v` for unabridged diagnostics.
@@ -305,7 +329,59 @@ in `variable (h : False)` each make Lean exit with code 0 for a false theorem;
 The rule is part of the translation prompt and is checked again on the result:
 a model whose signature uses `Nat` for a `u32` is sent back before Lean runs.
 Generated specs are also refused if they contain `import`, `#eval` or anything
-else that would execute code while compiling.
+else that would execute code while compiling, `IO`, or commands such as `notation`
+and `macro` that can change what the rest of the file means.
+
+### The model has to do what the code does (Mode 2)
+
+Lean proves theorems about the Lean model, not about your file. If the language
+model quietly repairs a bug while translating, every theorem can be proven and
+your code is still wrong. So before anything is proven, `auto-lean` calls your
+function and its Lean model on the same inputs, up to 100 of them, and the
+results have to be equal. The inputs are small numbers, the limits of the type,
+the numbers that occur in your code and their neighbours, and random ones.
+
+This is the buggy `midpoint`, translated with the formula of the fixed version
+(`tests/fixtures/midpoint_hidden.replay.md`):
+
+```text
+$ auto-lean prove-code examples/midpoint_bug.rs \
+    --provider mock --max-iters 3
+[...]
+[1/3] asking the model ... reply in 0.0s
+      spec   ✓ 2 theorems, type-checks in 0.93s
+      model  ✗ the model does not do what the code does
+               midpoint(1, 0) returns 0, but the model returns 2147483648
+               midpoint(2, 0) returns 1, but the model returns 2147483649
+               midpoint(2, 1) returns 1, but the model returns 2147483649
+[...]
+```
+
+The differences go back to the language model, which has to try again. A theorem
+that does not mention your function is refused as well: it says nothing about
+your code.
+
+- **It is a test, not a proof.** A difference that none of the inputs shows goes
+  unnoticed. The line below `VERIFIED` says how far the comparison went, for
+  example: "The theorems are about the Lean model, which returned the same as the
+  code on 100 inputs (tested, not proven)."
+- **It runs your code**, in a separate process and with time limits. Python code
+  is stopped when it tries to write a file, open a connection or start a program.
+  Rust files that contain `unsafe` or `extern`, or use `std::fs`, `std::net`,
+  `std::process` or `std::os`, are not run. This prevents accidents, but it is
+  not a sandbox: use `--no-run` for code you do not trust.
+- **Not everything can be compared.** The function has to be at the top level of
+  the file and take integers, `bool`s or lists of them; it may also return
+  tuples, nested lists, `None`, `Option` or `Result`. The file has to work on its
+  own, without other files of your project and, for Rust, without other crates.
+  Otherwise the output says why nothing was compared and the proofs go on, so
+  read the Lean model yourself in that case.
+- **Inputs on which your code fails**, with an exception, a panic or a timeout,
+  are reported but do not count as a difference: a Lean function always returns
+  something.
+- **Rounding is a difference.** In Python, `int(x / 2)` goes through a `float`,
+  which is not exact for large numbers, so a model with exact arithmetic is
+  refused unless you pass `--no-run`.
 
 ## Try it without an API key
 
@@ -347,8 +423,10 @@ VERIFIED theorem `myRev_myRev` in 3 iterations (1.6s)
 ```
 
 The other fixtures replay Mode 2 the same way: `pricing.replay.md`,
-`midpoint_fixed.replay.md` and `midpoint_bug.replay.md` (use `--max-iters 3`
-with the last one; it holds three proof attempts).
+`midpoint_fixed.replay.md`, `midpoint_bug.replay.md` and, also for
+`examples/midpoint_bug.rs`, `midpoint_hidden.replay.md`, in which the language
+model first hides the bug in two different ways. Use `--max-iters 3` with the last
+two; they hold three proof attempts.
 
 ## Limits worth knowing
 
@@ -356,29 +434,34 @@ with the last one; it holds three proof attempts).
   allowed attempts: a strong hint when Lean's diagnostics show a counterexample,
   as above, and otherwise a reason to raise `--max-iters` or read the spec.
 - **The invariants are proposals.** A verified theorem is only as meaningful as
-  its statement, so read the generated spec (`--spec-only`). The translation of
-  the function body is the model's reading of your code; types are enforced, the
-  body is not.
-- **Rust arithmetic is modelled as wrapping**, as in release builds. Where a
-  property fails because of wraparound, a debug build would panic instead.
+  its statement, so read the generated spec (`--spec-only`). Every theorem has to
+  mention your function, but it can still be trivial, or have a hypothesis that
+  leaves out the inputs with the bug.
+- **The Lean model is tested against your code, not proven equal to it.** See
+  [above](#the-model-has-to-do-what-the-code-does-mode-2) for what the test
+  covers.
+- **Rust arithmetic is modelled as wrapping**, as in release builds, and the
+  comparison compiles your code the same way. Where a property fails because of
+  wraparound, a debug build would panic instead.
 - **Core library only.** Candidates cannot add imports, and Mathlib tactics such
   as `linarith` or `ring` are not available.
 - **Lean runs code while compiling.** The guard rejects `#eval`-style commands
   in model output before Lean sees them, but your own input files are compiled
-  as they are.
+  as they are. `prove-code` also runs your function, unless you pass `--no-run`.
 - **The guard is a syntactic check plus an axiom audit**, not a proof that a
   model cannot cheat. For adversarial settings, add an independent checker.
 
 ## Development
 
 ```sh
-cargo test                            # 152 tests
+cargo test                            # 178 tests
 AUTO_LEAN_REQUIRE_LEAN=1 cargo test   # fail, rather than skip, without Lean
 ```
 
 The unit tests need neither Lean nor a network: the model is a `MockProvider`
-and Lean a scripted stand-in. `tests/real_lean.rs` and `tests/cli.rs` run the
-same scenarios against the real `lean` binary and skip themselves if it is not
+and Lean a scripted stand-in. Some of them compile and run small Rust programs,
+or Python ones if Python is installed. `tests/real_lean.rs` and `tests/cli.rs` run
+the same scenarios against the real `lean` binary and skip themselves if it is not
 installed.
 
 `tests/lexer_corpus.rs` (ignored by default) checks the guard's lexer against
@@ -405,6 +488,7 @@ src/
 │   └── prompts.rs       system and repair prompts
 └── translator/
     ├── mod.rs           Python/Rust → Lean spec, validation, hand-off
+    ├── compare/         runs your code and its Lean model on the same inputs
     └── prompts.rs       translation prompt and the type-fidelity rule
 examples/                demo.lean, pricing.py, midpoint_bug.rs, midpoint_fixed.rs
 tests/                   real-Lean and CLI tests, replay fixtures

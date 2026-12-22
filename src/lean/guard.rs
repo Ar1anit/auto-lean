@@ -124,7 +124,19 @@ const DENIED_IN_ADDITIONS: &[&str] = &[
     "attribute",
     "import",
     "prelude",
-    // syntax extensions
+    // code execution during elaboration
+    "initialize",
+    "builtin_initialize",
+    "run_cmd",
+    "run_elab",
+    "run_meta",
+    "run_tac",
+    "by_elab",
+];
+
+/// Commands that can give existing syntax a new meaning. Neither additions nor
+/// machine-written specs may contain them.
+const SYNTAX_EXTENSIONS: &[&str] = &[
     "notation",
     "infix",
     "infixl",
@@ -146,14 +158,6 @@ const DENIED_IN_ADDITIONS: &[&str] = &[
     "simproc_decl",
     "register_simp_attr",
     "declare_simp_like_tactic",
-    // code execution during elaboration
-    "initialize",
-    "builtin_initialize",
-    "run_cmd",
-    "run_elab",
-    "run_meta",
-    "run_tac",
-    "by_elab",
 ];
 
 /// Commands that run code while Lean elaborates a file, or pull other files in.
@@ -169,6 +173,10 @@ const EXECUTABLE_COMMANDS: &[&str] = &[
     "run_tac",
     "by_elab",
 ];
+
+/// The types of programs with side effects. A model of a function has no use for
+/// them, and models are executed to compare them with the source code.
+const IO_TYPES: &[&str] = &["IO", "EIO", "BaseIO"];
 
 /// `set_option` names a candidate may use. Everything else is rejected, most
 /// importantly `debug.skipKernelTC`.
@@ -266,6 +274,8 @@ impl Target {
 pub struct Definition {
     /// The name as written, e.g. `midpoint` or `Pricing.applyDiscount`.
     pub name: String,
+    /// The name including the namespaces it is declared in.
+    pub qualified_name: String,
     /// 1-based line of the keyword.
     pub line: usize,
     /// Identifiers in the signature (binders and result type), in order.
@@ -870,6 +880,9 @@ pub fn scan(source: &str) -> Vec<Violation> {
 #[derive(Debug, Clone)]
 struct TargetInfo {
     target: Target,
+    /// Index of the chunk that ends at this target's first `sorry`, so it contains
+    /// the statement.
+    first_header: usize,
     /// Index of the chunk that ends at this target's last `sorry`.
     last_header: usize,
 }
@@ -943,6 +956,7 @@ impl Spec {
                                 line: tokens[*keyword].line,
                                 holes: 1,
                             },
+                            first_header: header,
                             last_header: header,
                         });
                     }
@@ -955,6 +969,7 @@ impl Spec {
                                 line: token.line,
                                 holes: 1,
                             },
+                            first_header: header,
                             last_header: header,
                         });
                     }
@@ -1011,6 +1026,16 @@ impl Spec {
         self.targets.iter().map(|info| info.target.holes).sum()
     }
 
+    /// Whether a target (an index into [`Spec::targets`]) mentions `name` before its
+    /// first `sorry`, which usually means in its statement. `Pricing.name` and
+    /// `x.name` count as well.
+    pub fn mentions(&self, target: usize, name: &str) -> bool {
+        let statement = self.chunks[self.targets[target].first_header].clone();
+        self.tokens[statement]
+            .iter()
+            .any(|token| token.kind == Kind::Word && last_component(&token.text) == name)
+    }
+
     /// Every `def` and `abbrev` with the identifiers of its signature, i.e. of
     /// everything between the name and the body.
     pub fn definitions(&self) -> Vec<Definition> {
@@ -1053,6 +1078,7 @@ impl Spec {
             }
             definitions.push(Definition {
                 name: name.text.clone(),
+                qualified_name: declaration_name(tokens, index).unwrap_or(name.text.clone()),
                 line: keyword.line,
                 signature,
             });
@@ -1060,17 +1086,26 @@ impl Spec {
         definitions
     }
 
-    /// Commands in the spec that would run code during elaboration (`#eval`,
-    /// `run_cmd`, ...) or load other files (`import`).
+    /// What a machine-written spec must not contain: commands that would run code
+    /// during elaboration (`#eval`, `run_cmd`, ...), load other files (`import`) or
+    /// change the meaning of what follows (`notation`), and anything about `IO`.
     pub fn executable_constructs(&self) -> Vec<Violation> {
         let tokens = &self.tokens;
         let mut found = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
-            if token.kind == Kind::Word && EXECUTABLE_COMMANDS.contains(&token.text.as_str()) {
+            let text = token.text.as_str();
+            let is_command =
+                || EXECUTABLE_COMMANDS.contains(&text) || SYNTAX_EXTENSIONS.contains(&text);
+            let is_io = || {
+                name_parts(text)
+                    .into_iter()
+                    .any(|part| IO_TYPES.contains(&unescape(part)))
+            };
+            if token.kind == Kind::Word && (is_command() || is_io()) {
                 found.push(Violation::at(
                     ViolationKind::DisallowedAddition,
                     token,
-                    format!("`{}` is not allowed", token.text),
+                    format!("`{text}` is not allowed"),
                 ));
             } else if let Some(command) = hash_command(tokens, index, tokens.len()) {
                 found.push(Violation::at(
@@ -1277,7 +1312,10 @@ impl Spec {
             let token = &cand[index];
             let next = (index + 1 < gap.end).then(|| &cand[index + 1]);
             match token.kind {
-                Kind::Word if DENIED_IN_ADDITIONS.contains(&token.text.as_str()) => {
+                Kind::Word
+                    if DENIED_IN_ADDITIONS.contains(&token.text.as_str())
+                        || SYNTAX_EXTENSIONS.contains(&token.text.as_str()) =>
+                {
                     violations.push(disallowed(
                         token,
                         format!(
@@ -1919,6 +1957,29 @@ theorem axiomatic (unsafeCount externs : Nat) : True := trivial
             }]
         );
         assert_eq!(spec.hole_count(), 1);
+    }
+
+    #[test]
+    fn knows_full_names_and_what_a_target_mentions() {
+        let spec = Spec::parse(
+            "namespace Shop\n\
+             def half (x : Int) : Int := x / 2\n\
+             theorem first (x : Int) : 2 * half x ≤ x := by sorry\n\
+             theorem second (x : Int) : x.half = Shop.half x := by sorry\n\
+             theorem third (x : Int) : halfway x = x := by sorry -- half\n\
+             end Shop\n\
+             def half (x : Int) : Int := x\n",
+        )
+        .unwrap();
+        let names: Vec<_> = spec
+            .definitions()
+            .into_iter()
+            .map(|definition| (definition.name, definition.qualified_name))
+            .collect();
+        let name = |short: &str, full: &str| (short.to_string(), full.to_string());
+        assert_eq!(names, [name("half", "Shop.half"), name("half", "half")]);
+        let mentions: Vec<_> = (0..3).map(|target| spec.mentions(target, "half")).collect();
+        assert_eq!(mentions, [true, true, false]);
     }
 
     #[test]

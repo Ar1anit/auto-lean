@@ -9,8 +9,9 @@
 //! * [`agent`] drives the generate → guard → verify → repair loop
 //!   ([`agent::Solver`]) on top of an [`agent::llm::LlmProvider`].
 //! * [`translator`] turns a Python or Rust function into a Lean model with
-//!   `sorry`-terminated invariants ([`translator::Translator`]) and hands it to
-//!   the same loop ([`translator::prove_code`]).
+//!   `sorry`-terminated invariants ([`translator::Translator`]), can compare that
+//!   model with the code ([`translator::Comparison`]) and hands it to the same
+//!   loop ([`translator::prove_code`]).
 
 pub mod agent;
 pub mod lean;

@@ -8,12 +8,15 @@
 //!    commands that execute code, the expected shape, and the strict
 //!    type-fidelity rule ([`check_type_fidelity`]);
 //! 2. it must parse and type-check in Lean, where `sorry` is tolerated for this
-//!    one step only.
+//!    one step only;
+//! 3. if asked for ([`Translator::with_comparison`]), the source code and the model
+//!    are run on the same inputs and have to return the same results.
 //!
 //! A rejected spec goes back to the model with the reason, at most
 //! [`MAX_TRANSLATION_RETRIES`] times. [`prove_code`] then hands the validated
 //! spec to the same [`Solver`] loop that Mode 1 uses.
 
+mod compare;
 pub mod prompts;
 
 use std::collections::BTreeSet;
@@ -27,6 +30,7 @@ use thiserror::Error;
 use crate::agent::llm::{LlmProvider, Message};
 use crate::agent::{Observer, Silent, SolveConfig, SolveError, SolveReport, Solver, parse_reply};
 use crate::lean::{LeanChecker, LeanDiagnostic, LeanError, Spec, SpecError, Target, Violation};
+pub use compare::{Compared, ComparedFunction, Comparison, Mismatch};
 
 /// How many times a rejected translation is sent back for correction.
 pub const MAX_TRANSLATION_RETRIES: usize = 2;
@@ -109,6 +113,8 @@ pub enum SpecProblem {
     },
     /// Lean had to be killed after this long.
     Timeout(Duration),
+    /// The model does not do what the source code does.
+    Differs(Vec<Mismatch>),
 }
 
 impl SpecProblem {
@@ -144,6 +150,13 @@ impl SpecProblem {
                     elapsed.as_secs_f64()
                 )
             }
+            SpecProblem::Differs(mismatches) => {
+                let first = mismatches.first().map(ToString::to_string);
+                format!(
+                    "the model does not do what the code does: {}",
+                    first.unwrap_or_default()
+                )
+            }
         }
     }
 }
@@ -159,6 +172,8 @@ pub struct Translation {
     pub attempts: usize,
     /// How many times Lean was invoked.
     pub lean_runs: usize,
+    /// How the model relates to the source code, if they were compared.
+    pub comparison: Option<Comparison>,
 }
 
 /// Progress notifications emitted while translating.
@@ -176,10 +191,17 @@ pub enum TranslateEvent<'a> {
         attempt: usize,
         problem: &'a SpecProblem,
     },
+    /// Lean accepts the spec. It can still be rejected if the model turns out to
+    /// differ from the source code.
     Validated {
         attempt: usize,
         targets: &'a [Target],
         lean_time: Duration,
+    },
+    /// No difference between the model and the source code was found.
+    Compared {
+        attempt: usize,
+        comparison: &'a Comparison,
     },
 }
 
@@ -348,6 +370,12 @@ fn check_shape(source: &str, language: SourceLanguage, spec: &Spec) -> Vec<Strin
         .map(|violation| format!("line {}", violation))
         .collect();
 
+    for name in compare::RESERVED {
+        if spec.source().contains(name) {
+            problems.push(format!("`{name}` is reserved and must not be used"));
+        }
+    }
+
     let targets = spec.targets();
     let is_theorem = |target: &&Target| target.kind == "theorem" || target.kind == "lemma";
     for stray in targets.iter().filter(|target| !is_theorem(target)) {
@@ -365,16 +393,31 @@ fn check_shape(source: &str, language: SourceLanguage, spec: &Spec) -> Vec<Strin
 
     let functions = source_functions(source, language);
     let definitions = spec.definitions();
-    let modelled = functions.iter().any(|function| {
-        definitions
-            .iter()
-            .any(|definition| same_function(&definition.name, &function.name))
-    });
-    if let (false, Some(function)) = (modelled, functions.first()) {
+    let models: Vec<&str> = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .filter(|name| {
+            functions
+                .iter()
+                .any(|function| same_function(name, &function.name))
+        })
+        .collect();
+    if let (true, Some(function)) = (models.is_empty(), functions.first()) {
         problems.push(format!(
             "the file must contain a `def` named after the source function `{}`",
             function.name
         ));
+    }
+    for (index, theorem) in targets.iter().enumerate().filter(|(_, t)| is_theorem(t)) {
+        let is_about =
+            |model: &&str| spec.mentions(index, model.rsplit('.').next().unwrap_or(model));
+        if !models.is_empty() && !models.iter().any(is_about) {
+            problems.push(format!(
+                "{} says nothing about the source code, because it does not mention `{}`",
+                theorem.label(),
+                models.join("` or `")
+            ));
+        }
     }
     problems
 }
@@ -412,6 +455,7 @@ pub struct Translator<'a> {
     lean: &'a dyn LeanChecker,
     max_retries: usize,
     lean_version: Option<String>,
+    comparison: bool,
 }
 
 impl<'a> Translator<'a> {
@@ -421,6 +465,7 @@ impl<'a> Translator<'a> {
             lean,
             max_retries: MAX_TRANSLATION_RETRIES,
             lean_version: None,
+            comparison: false,
         }
     }
 
@@ -432,6 +477,14 @@ impl<'a> Translator<'a> {
 
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
+        self
+    }
+
+    /// Whether to run the source code and its model on the same inputs, and to
+    /// reject a model that gives other results. Off by default, because this
+    /// executes the source code.
+    pub fn with_comparison(mut self, comparison: bool) -> Self {
+        self.comparison = comparison;
         self
     }
 
@@ -479,18 +532,45 @@ impl<'a> Translator<'a> {
                 .validate(source, language, &code, &mut lean_runs)
                 .await?
             {
-                Ok((targets, lean_time)) => {
+                Ok((spec, lean_time)) => {
+                    let targets = spec.targets();
                     observer.on_event(&TranslateEvent::Validated {
                         attempt,
                         targets: &targets,
                         lean_time,
                     });
-                    return Ok(Translation {
-                        spec: code,
-                        targets,
-                        attempts: attempt,
-                        lean_runs,
-                    });
+                    let compared = if self.comparison {
+                        compare::compare(
+                            self.lean,
+                            source,
+                            language,
+                            &spec,
+                            lean_time,
+                            &mut lean_runs,
+                        )
+                        .await?
+                        .map(Some)
+                    } else {
+                        Ok(None)
+                    };
+                    match compared {
+                        Ok(comparison) => {
+                            if let Some(comparison) = &comparison {
+                                observer.on_event(&TranslateEvent::Compared {
+                                    attempt,
+                                    comparison,
+                                });
+                            }
+                            return Ok(Translation {
+                                spec: code,
+                                targets,
+                                attempts: attempt,
+                                lean_runs,
+                                comparison,
+                            });
+                        }
+                        Err(mismatches) => SpecProblem::Differs(mismatches),
+                    }
                 }
                 Err(problem) => problem,
             };
@@ -523,7 +603,7 @@ impl<'a> Translator<'a> {
         language: SourceLanguage,
         code: &str,
         lean_runs: &mut usize,
-    ) -> Result<Result<(Vec<Target>, Duration), SpecProblem>, TranslateError> {
+    ) -> Result<Result<(Spec, Duration), SpecProblem>, TranslateError> {
         if code.trim().is_empty() {
             return Ok(Err(SpecProblem::NoCode));
         }
@@ -546,7 +626,7 @@ impl<'a> Translator<'a> {
                 output: output.combined(),
             }));
         }
-        Ok(Ok((spec.targets(), output.duration)))
+        Ok(Ok((spec, output.duration)))
     }
 }
 
@@ -568,6 +648,10 @@ pub enum ProveCodeError {
 
 /// Mode 2 end to end: translate `source` into a Lean spec, validate it, and run
 /// the proof-search loop on it.
+///
+/// This never executes `source`, so nothing checks that the model does what the
+/// code does. The command-line tool does check it: it calls a [`Translator`] with
+/// [`Translator::with_comparison`] and passes the spec on to a [`Solver`].
 #[allow(clippy::too_many_arguments)]
 pub async fn prove_code(
     llm: &dyn LlmProvider,
@@ -652,6 +736,7 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
                 TranslateEvent::Validated { targets, .. } => {
                     format!("valid: {} theorems", targets.len())
                 }
+                TranslateEvent::Compared { .. } => "compared".to_string(),
             });
         };
 
@@ -977,8 +1062,21 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
             shape_problems(&evil),
             [
                 "line 1:0: `import` is not allowed",
-                "line 3:0: `#eval` commands are not allowed"
+                "line 3:0: `#eval` commands are not allowed",
+                "line 3:6: `IO.Process.run` is not allowed"
             ]
+        );
+
+        // The model is going to be run, so it must neither do I/O nor redefine
+        // the commands that run it.
+        let io = format!("{model}def go : BaseIO Unit := pure ()\n{theorems}");
+        assert_eq!(shape_problems(&io), ["line 2:9: `BaseIO` is not allowed"]);
+        let fake = format!("{model}macro_rules | `(#eval! $x) => `(#eval 0)\n{theorems}");
+        assert!(shape_problems(&fake)[0].starts_with("line 2:0: `macro_rules`"));
+        let name = format!("{model}def AutoLeanCompare.report : Bool := true\n{theorems}");
+        assert_eq!(
+            shape_problems(&name),
+            ["`AutoLeanCompare` is reserved and must not be used"]
         );
 
         let axiom = format!("{model}axiom cheat : False\n{theorems}");
@@ -986,6 +1084,21 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
             lint(MIDPOINT_RS, SourceLanguage::Rust, &axiom),
             Err(SpecProblem::Forbidden(_))
         ));
+    }
+
+    /// A proof of `1 = 1` would otherwise count as a proof about the code.
+    #[test]
+    fn lint_rejects_theorems_about_something_else() {
+        let model = "def midpoint (lo hi : UInt32) : UInt32 := (lo + hi) / 2\n";
+        let about = "theorem about (x : UInt32) : midpoint x x = x := by sorry\n";
+        let unrelated = "theorem unrelated (x : UInt32) : x = x := by sorry -- midpoint\n";
+        assert_eq!(
+            shape_problems(&format!("{model}{about}{unrelated}")),
+            [
+                "theorem `unrelated` says nothing about the source code, because it does not \
+                 mention `midpoint`"
+            ]
+        );
     }
 
     #[test]

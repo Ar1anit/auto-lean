@@ -13,7 +13,7 @@ use auto_lean::agent::{Rejection, Silent, SolveConfig, SolveEvent, Solver};
 use auto_lean::lean::{
     AuditOutcome, LeanChecker, LeanRunner, STANDARD_AXIOMS, Severity, Spec, ViolationKind,
 };
-use auto_lean::translator::{SourceLanguage, prove_code};
+use auto_lean::translator::{Compared, SourceLanguage, Translator, prove_code};
 
 use common::read;
 
@@ -353,6 +353,47 @@ async fn mode2_cannot_prove_the_overflowing_midpoint() {
         diagnostics[0].message
     );
     assert!(solve.model_note().unwrap().contains("2147483648"));
+}
+
+/// Arguments and results have to mean the same on both sides, whatever their type.
+/// Otherwise the comparison would reject models that are right.
+#[tokio::test]
+async fn mode2_compares_every_kind_of_type() {
+    require_lean!();
+    let source = "\
+fn signed(a: i8, b: i64) -> (i8, i64) { (a * 3, -b) }
+fn unsigned(a: u16, b: usize, c: u128) -> (u16, (usize, u128)) { (a + 1, (b * 3, c - 1)) }
+fn flags(a: bool, xs: &[bool]) -> Vec<bool> { xs.iter().map(|x| *x != a).collect() }
+fn last(xs: Vec<i32>) -> Option<i32> { xs.last().copied() }
+";
+    let spec = "\
+def signed (a : Int8) (b : BitVec 64) : Int8 × BitVec 64 := (a * 3, -b)
+def unsigned (a : UInt16) (b : USize) (c : BitVec 128) : UInt16 × USize × BitVec 128 :=
+  (a + 1, b * 3, c - 1)
+def flags (a : Bool) (xs : Array Bool) : Array Bool := xs.map (· != a)
+def last (xs : List Int32) : Option Int32 := xs.getLast?
+
+theorem signed_zero : signed 0 0 = (0, 0) := by sorry
+theorem last_nil : last [] = none := by sorry
+";
+    let llm = MockProvider::new([format!("```lean\n{spec}```")]);
+    let runner = lean();
+    let translation = Translator::new(&llm, &runner)
+        .with_comparison(true)
+        .translate(source, SourceLanguage::Rust, "types.rs", &mut Silent)
+        .await
+        .unwrap();
+
+    let functions = translation.comparison.unwrap().functions;
+    let names: Vec<_> = functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["signed", "unsigned", "flags", "last"]);
+    for function in &functions {
+        // How many depends on how fast the calls were; most of the 100 have to be there.
+        assert!(
+            matches!(function.result, Compared::Agrees { inputs, .. } if inputs > 50),
+            "{function:?}"
+        );
+    }
 }
 
 /// "Could not prove" is not just prover weakness here: the invariant is false

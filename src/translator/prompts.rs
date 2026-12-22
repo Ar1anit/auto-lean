@@ -58,15 +58,18 @@ Lean's core library is available: no imports and no Mathlib.
 1. The model: a `def` for the function, named after it, plus a `def` for every helper it \
 calls. Keep the same parameters in the same order and the same control flow and arithmetic. \
 Translate what the code does, not what it was probably meant to do: never repair a suspected \
-bug, and never rewrite an expression into one you consider equivalent.
+bug, and never rewrite an expression into one you consider equivalent. The model is run \
+against the code on many inputs, including extreme ones, and has to return the same results. \
+So it must be computable and take no extra parameters such as fuel or hypotheses. Use `Bool` \
+rather than `Prop` for a truth value, and a tuple rather than a structure of your own.
 2. The invariants: {MIN_THEOREMS} or {MAX_THEOREMS} `theorem` statements about the model, \
 each ending in `:= by sorry`. Do not prove them.
 
 ## Choosing the invariants
 - State what a caller would expect from the function's name, signature and documentation: \
 bounds on the result, non-negativity, monotonicity, idempotence, fixed points, symmetry.
-- Each theorem is one universally quantified statement. Prefer several simple theorems to \
-one large conjunction.
+- Each theorem is one universally quantified statement about the function, so it has to \
+mention its name. Prefer several simple theorems to one large conjunction.
 - Add a hypothesis only for a precondition the function's contract obviously has, such as \
 `lo ≤ hi` for the midpoint of a range.
 - Keep the statements within reach of Lean's core automation (`omega`, `simp`, `decide`, \
@@ -76,8 +79,8 @@ one large conjunction.
 ## Answer format
 Reply with the Lean file in a single ```lean code block and nothing else.
 - Use `sorry` only as the proof of the theorems; every definition must be complete.
-- Do not use `axiom`, `unsafe`, `partial`, `implemented_by`, `extern`, `import`, or `#eval` \
-and other `#` commands.
+- Do not use `axiom`, `unsafe`, `partial`, `implemented_by`, `extern`, `import`, `IO`, \
+`notation`, `macro` and other syntax extensions, or `#eval` and other `#` commands.
 - If the function cannot be modelled faithfully under these rules (floating point, I/O, \
 shared mutable state, loops without an obvious bound), reply with a single line that starts \
 with `UNSUPPORTED:` and gives the reason instead.
@@ -159,6 +162,28 @@ pub fn rejection_feedback(problem: &SpecProblem, spec: &str) -> String {
              simple and structurally recursive.\n",
             elapsed.as_secs_f64()
         ),
+        SpecProblem::Differs(mismatches) => {
+            let mut text = String::from(
+                "The source code and the model were run on the same inputs, and they do not do \
+                 the same:\n\n",
+            );
+            for mismatch in mismatches {
+                let _ = writeln!(text, "- {mismatch}");
+            }
+            text.push_str(
+                "\nThe model must compute exactly what the code computes on every input, including \
+                 overflow, rounding and anything else that looks like a mistake. If the code has a \
+                 bug, the model must have the same bug; the theorems are there to expose it.\n",
+            );
+            if mismatches.iter().any(|mismatch| mismatch.model.is_err()) {
+                text.push_str(
+                    "The model must also be computable and take exactly the parameters of the source \
+                     function, in the same order. Use `Bool` rather than `Prop`, and a tuple rather \
+                     than a structure of your own.\n",
+                );
+            }
+            text
+        }
     };
     feedback.push_str(
         "\nReturn the complete corrected Lean file in a single ```lean code block, keeping the \
@@ -170,6 +195,7 @@ pub fn rejection_feedback(problem: &SpecProblem, spec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translator::Mismatch;
     use std::time::Duration;
 
     #[test]
@@ -261,5 +287,20 @@ mod tests {
             output: "segfault\n".into(),
         };
         assert!(rejection_feedback(&crash, "").contains("segfault"));
+
+        let mismatch = |model| Mismatch {
+            call: "midpoint(1, 0)".to_string(),
+            code: "0".to_string(),
+            model,
+        };
+        let wrong = SpecProblem::Differs(vec![mismatch(Ok("2147483648".to_string()))]);
+        let feedback = rejection_feedback(&wrong, "");
+        assert!(
+            feedback.contains("- midpoint(1, 0) returns 0, but the model returns 2147483648\n")
+        );
+        assert!(feedback.contains("the model must have the same bug"));
+        assert!(!feedback.contains("computable"));
+        let stuck = SpecProblem::Differs(vec![mismatch(Err("it is `noncomputable`".to_string()))]);
+        assert!(rejection_feedback(&stuck, "").contains("must also be computable"));
     }
 }

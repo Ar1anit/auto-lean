@@ -113,6 +113,7 @@ fn help_lists_the_three_commands() {
     assert_eq!(code, 0);
     for expected in [
         "--spec-only",
+        "--no-run",
         "--max-iters",
         "--provider",
         "--model",
@@ -399,6 +400,7 @@ fn prove_code_catches_the_midpoint_overflow() {
     for expected in [
         "input  examples/midpoint_bug.rs (Rust)",
         "spec   ✓ 2 theorems",
+        "model  ✓ does what `midpoint` does on ",
         "def midpoint (lo hi : UInt32) : UInt32 :=",
         "NOT VERIFIED no accepted proof after 3 iterations",
         "✗ theorem `midpoint_ge_lo`: not proven",
@@ -431,6 +433,11 @@ fn prove_code_verifies_the_fixed_midpoint_and_the_pricing_function() {
         stderr.contains("VERIFIED 2 theorems (midpoint_ge_lo, midpoint_le_hi) in 1 iteration"),
         "{stderr}"
     );
+    assert!(
+        stderr.contains("model  ✓ does what `midpoint` does on ")
+            && stderr.contains("(tested, not proven)"),
+        "{stderr}"
+    );
     assert!(stdout.contains("def midpoint (lo hi : UInt32) : UInt32 :=\n  lo + (hi - lo) / 2"));
     assert!(!stdout.contains("sorry"));
 
@@ -450,6 +457,120 @@ fn prove_code_verifies_the_fixed_midpoint_and_the_pricing_function() {
     );
     assert!(stdout.contains("def applyDiscount (priceCents discountPct : Int) : Int :="));
     assert!(!stdout.contains("sorry"));
+}
+
+/// Two ways for a model to make the bug disappear: repairing it, and assuming that
+/// it does not happen. The theorems hold for both, so only running the code tells.
+#[test]
+fn prove_code_rejects_models_that_hide_the_bug() {
+    require_lean!();
+    let (code, stdout, stderr) = run(replay(
+        "tests/fixtures/midpoint_hidden.replay.md",
+        &[
+            "prove-code",
+            "examples/midpoint_bug.rs",
+            "--provider",
+            "mock",
+            "--max-iters",
+            "3",
+        ],
+    ));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let mut rest = stderr.as_str();
+    for expected in [
+        "model  ✗ the model does not do what the code does",
+        "midpoint(1, 0) returns 0, but the model returns 2147483648",
+        "model  ✗ the model does not do what the code does",
+        "but the model cannot be run: it needs more arguments than the code",
+        "model  ✓ does what `midpoint` does on ",
+        "NOT VERIFIED no accepted proof after 3 iterations",
+    ] {
+        let (_, after) = rest
+            .split_once(expected)
+            .unwrap_or_else(|| panic!("missing {expected:?} (or out of order) in:\n{stderr}"));
+        rest = after;
+    }
+}
+
+/// Python's `//` and Lean's `/` round differently when the divisor is negative, and
+/// for a divisor of zero only Python raises an exception.
+#[test]
+fn prove_code_compares_python_with_its_model() {
+    require_lean!();
+    let scratch = Scratch::new("share");
+    let source = scratch.path("share.py");
+    std::fs::write(
+        &source,
+        "def share(total: int, people: int) -> int:\n    return total // people\n",
+    )
+    .unwrap();
+    let script = ["total / people", "total.fdiv people"].map(|body| {
+        format!(
+            "```lean
+def share (total people : Int) : Int := {body}
+
+theorem share_one (total : Int) : share total 1 = total := by sorry
+
+theorem share_nothing (people : Int) : share 0 people = 0 := by sorry
+```"
+        )
+    });
+
+    let replies = scratch.path("share.replay.md");
+    std::fs::write(
+        &replies,
+        script.join(&format!("\n{MOCK_SCRIPT_SEPARATOR}\n")),
+    )
+    .unwrap();
+    let mut command = auto_lean(&[
+        "prove-code",
+        text(&source),
+        "--spec-only",
+        "--provider",
+        "mock",
+    ]);
+    command.env("AUTO_LEAN_MOCK_SCRIPT", &replies);
+    let (code, _, stderr) = run(command);
+    assert_eq!(code, 0, "{stderr}");
+    if stderr.contains("Python 3.8 or newer was not found") {
+        eprintln!("skipped: this test needs Python");
+        return;
+    }
+    for expected in [
+        "share(-1, -2) returns 0, but the model returns 1",
+        "model  ✓ does what `share` does on ",
+        "the code raises `ZeroDivisionError` on ",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "missing {expected:?} in:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn no_run_leaves_the_source_code_alone() {
+    require_lean!();
+    // This model is not what the code does, which only running it would reveal.
+    let command = replay(
+        "tests/fixtures/midpoint_fixed.replay.md",
+        &[
+            "prove-code",
+            "examples/midpoint_bug.rs",
+            "--provider",
+            "mock",
+            "--spec-only",
+            "--no-run",
+        ],
+    );
+    let (code, _, stderr) = run(command);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("which was not compared with the code (--no-run)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("does what"), "{stderr}");
 }
 
 #[test]
