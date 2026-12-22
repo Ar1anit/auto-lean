@@ -156,6 +156,9 @@ Prerequisites:
   lean --version        # Lean (version 4.x.y, ...)
   ```
 
+  The first call of `lean` downloads the compiler, so let it finish before you use
+  `auto-lean`. The first check after that can take half a minute or more, because
+  Lean is loaded from disk for the first time. Later ones are quick.
 - **Rust** 1.85 or newer, to build the tool.
 - For `prove-code`, the language your code is written in: `rustc`, or Python 3.8
   or newer. Without it, the Lean model cannot be compared with your code.
@@ -166,7 +169,7 @@ Prerequisites:
 cargo install --path .          # or: cargo build --release
 ```
 
-Tested with Lean 4.36.0.
+Tested with Lean 4.36.0 and 4.37.1.
 
 ## Usage
 
@@ -217,7 +220,8 @@ which runs the functions of your file; see
 [below](#the-model-has-to-do-what-the-code-does-mode-2).
 
 Global options: `--lean-bin <path>`, `--timeout <secs>` (per Lean run, default
-30) and `-v` for unabridged diagnostics.
+30) and `-v` for unabridged diagnostics. If the very first run exceeds the
+timeout, Lean gets up to five minutes to load and the run is repeated.
 
 **Exit status:** `0` verified, `1` not verified, `2` error (missing Lean, missing
 credentials, unreadable file, failed model request).
@@ -454,7 +458,7 @@ two; they hold three proof attempts.
 ## Development
 
 ```sh
-cargo test                            # 178 tests
+cargo test                            # 179 tests
 AUTO_LEAN_REQUIRE_LEAN=1 cargo test   # fail, rather than skip, without Lean
 ```
 
