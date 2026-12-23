@@ -1,4 +1,4 @@
-//! Mode 2: from a Python or Rust function to a Lean 4 spec, and on to a proof.
+//! Mode 2: from a Python, Rust or TypeScript function to a Lean 4 spec, and on to a proof.
 //!
 //! [`Translator::translate`] asks the model for a faithful Lean model of the
 //! function plus two or three invariants stated as `theorem ... := by sorry`.
@@ -8,13 +8,20 @@
 //!    commands that execute code, the expected shape, and the strict
 //!    type-fidelity rule ([`check_type_fidelity`]);
 //! 2. it must parse and type-check in Lean, where `sorry` is tolerated for this
-//!    one step only.
+//!    one step only;
+//! 3. if asked for ([`Translator::with_comparison`]), the source code and the model
+//!    are run on the same inputs and have to return the same results.
 //!
 //! A rejected spec goes back to the model with the reason, at most
 //! [`MAX_TRANSLATION_RETRIES`] times. [`prove_code`] then hands the validated
 //! spec to the same [`Solver`] loop that Mode 1 uses.
 
+pub mod check;
+mod compare;
+pub mod imports;
+pub mod list;
 pub mod prompts;
+mod typescript;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -26,7 +33,12 @@ use thiserror::Error;
 
 use crate::agent::llm::{LlmProvider, Message};
 use crate::agent::{Observer, Silent, SolveConfig, SolveError, SolveReport, Solver, parse_reply};
-use crate::lean::{LeanChecker, LeanDiagnostic, LeanError, Spec, SpecError, Target, Violation};
+use crate::lean::{
+    LeanChecker, LeanDiagnostic, LeanError, Spec, SpecError, Target, Violation, guard,
+};
+use compare::Question;
+pub use compare::{Caveat, Compared, ComparedFunction, Comparison, Differences, Mismatch, Trial};
+use typescript::Module;
 
 /// How many times a rejected translation is sent back for correction.
 pub const MAX_TRANSLATION_RETRIES: usize = 2;
@@ -58,10 +70,12 @@ static PYTHON_INT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bint\b").exp
 pub enum SourceLanguage {
     Python,
     Rust,
+    /// TypeScript, or JavaScript without types.
+    TypeScript,
 }
 
 impl SourceLanguage {
-    /// Detects the language from a file extension (`.py` or `.rs`).
+    /// Detects the language from a file extension such as `.py`, `.rs` or `.ts`.
     pub fn from_path(path: &Path) -> Result<Self, TranslateError> {
         let extension = path
             .extension()
@@ -70,6 +84,9 @@ impl SourceLanguage {
         match extension.as_deref() {
             Some("py") => Ok(SourceLanguage::Python),
             Some("rs") => Ok(SourceLanguage::Rust),
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => {
+                Ok(SourceLanguage::TypeScript)
+            }
             _ => Err(TranslateError::UnsupportedFile(path.display().to_string())),
         }
     }
@@ -78,6 +95,7 @@ impl SourceLanguage {
         match self {
             SourceLanguage::Python => "Python",
             SourceLanguage::Rust => "Rust",
+            SourceLanguage::TypeScript => "TypeScript",
         }
     }
 
@@ -86,6 +104,7 @@ impl SourceLanguage {
         match self {
             SourceLanguage::Python => "python",
             SourceLanguage::Rust => "rust",
+            SourceLanguage::TypeScript => "typescript",
         }
     }
 }
@@ -109,6 +128,8 @@ pub enum SpecProblem {
     },
     /// Lean had to be killed after this long.
     Timeout(Duration),
+    /// The model does not do what the source code does.
+    Differs(Differences),
 }
 
 impl SpecProblem {
@@ -144,6 +165,13 @@ impl SpecProblem {
                     elapsed.as_secs_f64()
                 )
             }
+            SpecProblem::Differs(differences) => {
+                let first = differences.examples.first().map(ToString::to_string);
+                format!(
+                    "the model does not do what the code does: {}",
+                    first.unwrap_or_default()
+                )
+            }
         }
     }
 }
@@ -159,6 +187,19 @@ pub struct Translation {
     pub attempts: usize,
     /// How many times Lean was invoked.
     pub lean_runs: usize,
+    /// How the model relates to the source code, if they were compared.
+    pub comparison: Option<Comparison>,
+    /// What happened when theorems were tried on many values, for those where that was
+    /// possible.
+    pub trials: Vec<(String, Trial)>,
+}
+
+impl Translation {
+    /// The first theorem that turned out to be false, and values that show it.
+    pub fn refuted(&self) -> Option<(&str, &str)> {
+        let mut trials = self.trials.iter();
+        trials.find_map(|(name, trial)| Some((name.as_str(), trial.counterexample.as_deref()?)))
+    }
 }
 
 /// Progress notifications emitted while translating.
@@ -176,10 +217,22 @@ pub enum TranslateEvent<'a> {
         attempt: usize,
         problem: &'a SpecProblem,
     },
+    /// Lean accepts the spec. It can still be rejected if the model turns out to
+    /// differ from the source code.
     Validated {
         attempt: usize,
         targets: &'a [Target],
         lean_time: Duration,
+    },
+    /// No difference between the model and the source code was found.
+    Compared {
+        attempt: usize,
+        comparison: &'a Comparison,
+    },
+    /// Theorems were tried on many values.
+    Tried {
+        attempt: usize,
+        trials: &'a [(String, Trial)],
     },
 }
 
@@ -201,8 +254,14 @@ impl TranslateObserver for Silent {
 /// Errors that end a translation.
 #[derive(Debug, Error)]
 pub enum TranslateError {
-    #[error("cannot tell the language of `{0}`: expected a .py or .rs file")]
+    #[error("cannot tell the language of `{0}`: expected a .py, .rs, .ts or .js file")]
     UnsupportedFile(String),
+
+    #[error("the file has several functions; choose one with --function: {}", .0.join(", "))]
+    ChooseFunction(Vec<String>),
+
+    #[error("there is no function `{0}` at the top level of the file{list}", list = one_of(.1))]
+    NoSuchFunction(String, Vec<String>),
 
     #[error("the model reports that this code cannot be translated faithfully: {0}")]
     Unsupported(String),
@@ -219,6 +278,38 @@ pub enum TranslateError {
     Llm(anyhow::Error),
 }
 
+fn one_of(functions: &[String]) -> String {
+    match functions {
+        [] => String::new(),
+        some => format!("; it has {}", some.join(", ")),
+    }
+}
+
+/// Finds out which function of the file is meant. A TypeScript file is too much to
+/// translate as a whole, so there has to be a choice if it has more than one. `None`
+/// stands for all of them.
+pub fn choose_function(
+    source: &str,
+    language: SourceLanguage,
+    wanted: Option<&str>,
+) -> Result<Option<String>, TranslateError> {
+    let mut names = Vec::new();
+    for function in source_functions(source, language) {
+        if !names.contains(&function.name) {
+            names.push(function.name);
+        }
+    }
+    match wanted {
+        Some(wanted) if names.iter().any(|name| name == wanted) => Ok(Some(wanted.to_string())),
+        Some(wanted) => Err(TranslateError::NoSuchFunction(wanted.to_string(), names)),
+        None if language == SourceLanguage::TypeScript && names.len() != 1 => {
+            Err(TranslateError::ChooseFunction(names))
+        }
+        None if language == SourceLanguage::TypeScript => Ok(names.pop()),
+        None => Ok(None),
+    }
+}
+
 /// A function found in the source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceFunction {
@@ -231,6 +322,14 @@ fn source_functions(source: &str, language: SourceLanguage) -> Vec<SourceFunctio
     let (definition, integer) = match language {
         SourceLanguage::Rust => (&*RUST_FN, &*RUST_INT),
         SourceLanguage::Python => (&*PYTHON_DEF, &*PYTHON_INT),
+        SourceLanguage::TypeScript => {
+            let functions = Module::read(source).functions().into_iter();
+            let functions = functions.map(|function| SourceFunction {
+                name: function.name.to_string(),
+                integer_types: BTreeSet::new(),
+            });
+            return functions.collect();
+        }
     };
     definition
         .captures_iter(source)
@@ -251,9 +350,10 @@ fn source_functions(source: &str, language: SourceLanguage) -> Vec<SourceFunctio
         .collect()
 }
 
-/// `apply_discount`, `applyDiscount` and `Pricing.apply_discount` name the same function.
+/// `apply_discount`, `applyDiscount` and `Pricing.apply_discount` name the same function,
+/// and so do `end` and `«end»`.
 fn same_function(lean_name: &str, source_name: &str) -> bool {
-    let normalize = |name: &str| name.replace('_', "").to_ascii_lowercase();
+    let normalize = |name: &str| name.replace(['_', '«', '»'], "").to_ascii_lowercase();
     let short = lean_name.rsplit('.').next().unwrap_or(lean_name);
     normalize(short) == normalize(source_name)
 }
@@ -280,6 +380,10 @@ fn lean_integer_type(rust: &str) -> &'static str {
 pub fn check_type_fidelity(source: &str, language: SourceLanguage, spec: &Spec) -> Vec<String> {
     let definitions = spec.definitions();
     let mut problems = Vec::new();
+
+    if language == SourceLanguage::TypeScript {
+        return compare::unfit_models(source, spec);
+    }
 
     for function in source_functions(source, language) {
         let Some(definition) = definitions
@@ -335,27 +439,56 @@ pub fn check_type_fidelity(source: &str, language: SourceLanguage, spec: &Spec) 
                     ));
                 }
             }
+            SourceLanguage::TypeScript => {}
         }
     }
     problems
 }
 
-/// Structural requirements on a generated spec.
-fn check_shape(source: &str, language: SourceLanguage, spec: &Spec) -> Vec<String> {
+/// What a machine-written file must not contain because it could run code, change the
+/// meaning of something else, or leave a definition open.
+fn untrustworthy(spec: &Spec) -> Vec<String> {
     let mut problems: Vec<String> = spec
-        .executable_constructs()
+        .untrusted_constructs()
         .iter()
         .map(|violation| format!("line {}", violation))
         .collect();
 
+    for name in compare::RESERVED {
+        if spec.source().contains(name) {
+            problems.push(format!("`{name}` is reserved and must not be used"));
+        }
+    }
+    // With these, an editor shows a text in another order than Lean reads it.
+    let is_control = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if spec.source().contains(is_control) {
+        problems.push("the file contains control characters that change the order of text".into());
+    }
+
     let targets = spec.targets();
-    let is_theorem = |target: &&Target| target.kind == "theorem" || target.kind == "lemma";
     for stray in targets.iter().filter(|target| !is_theorem(target)) {
         problems.push(format!(
             "`sorry` may only stand for the proof of a theorem, but the {} contains one",
             stray.label()
         ));
     }
+    problems
+}
+
+fn is_theorem(target: &&Target) -> bool {
+    target.kind == "theorem" || target.kind == "lemma"
+}
+
+/// Structural requirements on a generated spec. If only one `function` of the source is
+/// meant, the model has to be one of that function.
+fn check_shape(
+    source: &str,
+    language: SourceLanguage,
+    spec: &Spec,
+    function: Option<&str>,
+) -> Vec<String> {
+    let mut problems = untrustworthy(spec);
+    let targets = spec.targets();
     let theorems = targets.iter().filter(is_theorem).count();
     if !(MIN_THEOREMS..=MAX_THEOREMS).contains(&theorems) {
         problems.push(format!(
@@ -363,18 +496,38 @@ fn check_shape(source: &str, language: SourceLanguage, spec: &Spec) -> Vec<Strin
         ));
     }
 
-    let functions = source_functions(source, language);
+    let mut functions = source_functions(source, language);
+    functions.retain(|found| function.is_none_or(|function| function == found.name));
     let definitions = spec.definitions();
-    let modelled = functions.iter().any(|function| {
-        definitions
-            .iter()
-            .any(|definition| same_function(&definition.name, &function.name))
-    });
-    if let (false, Some(function)) = (modelled, functions.first()) {
+    let models: Vec<&str> = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .filter(|name| {
+            functions
+                .iter()
+                .any(|function| same_function(name, &function.name))
+        })
+        .collect();
+    if let (true, Some(function)) = (models.is_empty(), functions.first()) {
         problems.push(format!(
             "the file must contain a `def` named after the source function `{}`",
             function.name
         ));
+    }
+    for theorem in spec.theorems() {
+        let is_about = |model: &&str| {
+            let names = spec.built_on(model);
+            names.iter().any(|name| theorem.mentions(name))
+        };
+        let is_target = targets.iter().any(|target| target.line == theorem.line);
+        if is_target && !models.is_empty() && !models.iter().any(is_about) {
+            problems.push(format!(
+                "theorem `{}` says nothing about the source code, because it does not mention \
+                 `{}`",
+                theorem.name,
+                models.join("` or `")
+            ));
+        }
     }
     problems
 }
@@ -382,9 +535,18 @@ fn check_shape(source: &str, language: SourceLanguage, spec: &Spec) -> Vec<Strin
 /// Checks a generated spec without running anything: forbidden tokens, shape,
 /// and type fidelity. Lean is only invoked on specs that pass.
 pub fn lint(source: &str, language: SourceLanguage, lean_spec: &str) -> Result<Spec, SpecProblem> {
+    lint_function(source, language, lean_spec, None)
+}
+
+fn lint_function(
+    source: &str,
+    language: SourceLanguage,
+    lean_spec: &str,
+    function: Option<&str>,
+) -> Result<Spec, SpecProblem> {
     let spec = Spec::parse(lean_spec)
         .map_err(|SpecError::ForbiddenTokens(violations)| SpecProblem::Forbidden(violations))?;
-    let shape = check_shape(source, language, &spec);
+    let shape = check_shape(source, language, &spec, function);
     if !shape.is_empty() {
         return Err(SpecProblem::Shape(shape));
     }
@@ -412,6 +574,9 @@ pub struct Translator<'a> {
     lean: &'a dyn LeanChecker,
     max_retries: usize,
     lean_version: Option<String>,
+    function: Option<String>,
+    comparison: bool,
+    trials: bool,
 }
 
 impl<'a> Translator<'a> {
@@ -421,6 +586,9 @@ impl<'a> Translator<'a> {
             lean,
             max_retries: MAX_TRANSLATION_RETRIES,
             lean_version: None,
+            function: None,
+            comparison: false,
+            trials: false,
         }
     }
 
@@ -430,8 +598,29 @@ impl<'a> Translator<'a> {
         self
     }
 
+    /// The only function of the source to translate; see [`choose_function`].
+    pub fn with_function(mut self, function: Option<String>) -> Self {
+        self.function = function;
+        self
+    }
+
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
+        self
+    }
+
+    /// Whether to run the source code and its model on the same inputs, and to
+    /// reject a model that gives other results. Off by default, because this
+    /// executes the source code.
+    pub fn with_comparison(mut self, comparison: bool) -> Self {
+        self.comparison = comparison;
+        self
+    }
+
+    /// Whether to try the theorems on many values, which shows some of those that are
+    /// false. Off by default, because it takes another run of Lean.
+    pub fn with_trials(mut self, trials: bool) -> Self {
+        self.trials = trials;
         self
     }
 
@@ -444,9 +633,16 @@ impl<'a> Translator<'a> {
         observer: &mut dyn TranslateObserver,
     ) -> Result<Translation, TranslateError> {
         let system = prompts::system_prompt(language, self.lean_version.as_deref());
-        let mut messages = vec![Message::user(prompts::translation_prompt(
-            language, file_name, source,
-        ))];
+        let function = self.function.as_deref();
+        let shown = match (language, function) {
+            (SourceLanguage::TypeScript, Some(function)) => {
+                let slice = Module::read(source).slice(&[function], true);
+                slice.unwrap_or_else(|_| source.to_string())
+            }
+            _ => source.to_string(),
+        };
+        let prompt = prompts::translation_prompt(language, file_name, &shown, function);
+        let mut messages = vec![Message::user(prompt)];
         let max_attempts = self.max_retries + 1;
         let mut lean_runs = 0;
         let mut last_problem = String::new();
@@ -479,18 +675,59 @@ impl<'a> Translator<'a> {
                 .validate(source, language, &code, &mut lean_runs)
                 .await?
             {
-                Ok((targets, lean_time)) => {
+                Ok((spec, lean_time)) => {
+                    let targets = spec.targets();
                     observer.on_event(&TranslateEvent::Validated {
                         attempt,
                         targets: &targets,
                         lean_time,
                     });
-                    return Ok(Translation {
-                        spec: code,
-                        targets,
-                        attempts: attempt,
-                        lean_runs,
-                    });
+                    let compared = if self.comparison {
+                        compare::compare(
+                            self.lean,
+                            source,
+                            language,
+                            &spec,
+                            lean_time,
+                            &mut lean_runs,
+                        )
+                        .await?
+                        .map(Some)
+                    } else {
+                        Ok(None)
+                    };
+                    match compared {
+                        Ok(comparison) => {
+                            if let Some(comparison) = &comparison {
+                                observer.on_event(&TranslateEvent::Compared {
+                                    attempt,
+                                    comparison,
+                                });
+                            }
+                            let trials = if self.trials {
+                                let trials = self.try_theorems(source, language, &spec, lean_time);
+                                lean_runs += 1;
+                                trials.await?
+                            } else {
+                                Vec::new()
+                            };
+                            if !trials.is_empty() {
+                                observer.on_event(&TranslateEvent::Tried {
+                                    attempt,
+                                    trials: &trials,
+                                });
+                            }
+                            return Ok(Translation {
+                                trials,
+                                spec: code,
+                                targets,
+                                attempts: attempt,
+                                lean_runs,
+                                comparison,
+                            });
+                        }
+                        Err(differences) => SpecProblem::Differs(differences),
+                    }
                 }
                 Err(problem) => problem,
             };
@@ -515,6 +752,24 @@ impl<'a> Translator<'a> {
         })
     }
 
+    /// Tries the theorems that can be tried.
+    async fn try_theorems(
+        &self,
+        source: &str,
+        language: SourceLanguage,
+        spec: &Spec,
+        lean_time: Duration,
+    ) -> Result<Vec<(String, Trial)>, LeanError> {
+        let theorems = spec.theorems().into_iter();
+        let theorems: Vec<_> = theorems.map(|theorem| (theorem, Question::Truth)).collect();
+        let trials =
+            compare::try_theorems(self.lean, source, language, spec, &theorems, lean_time).await?;
+        let trials = theorems.into_iter().zip(trials);
+        Ok(trials
+            .filter_map(|((theorem, _), trial)| Some((theorem.name, trial?)))
+            .collect())
+    }
+
     /// Lints the spec, then makes sure Lean accepts it. `sorry` is fine here and
     /// nowhere else: at this point the theorems are only being stated.
     async fn validate(
@@ -523,30 +778,31 @@ impl<'a> Translator<'a> {
         language: SourceLanguage,
         code: &str,
         lean_runs: &mut usize,
-    ) -> Result<Result<(Vec<Target>, Duration), SpecProblem>, TranslateError> {
+    ) -> Result<Result<(Spec, Duration), SpecProblem>, TranslateError> {
         if code.trim().is_empty() {
             return Ok(Err(SpecProblem::NoCode));
         }
         // The lint also rules out commands that would execute code, so nothing
         // the model wrote is compiled before it passes.
-        let spec = match lint(source, language, code) {
+        let spec = match lint_function(source, language, code, self.function.as_deref()) {
             Ok(spec) => spec,
             Err(problem) => return Ok(Err(problem)),
         };
 
-        let output = self.lean.check(code).await?;
+        // Nothing in it is new to the lint, however Lean reads the file.
+        let output = self.lean.check(&guard::as_read(code)).await?;
         *lean_runs += 1;
         if output.timed_out {
             return Ok(Err(SpecProblem::Timeout(output.duration)));
         }
         if !output.success() {
             return Ok(Err(SpecProblem::Compile {
-                diagnostics: output.diagnostics(),
+                diagnostics: guard::diagnostics_in_source(code, &output),
                 exit_code: output.exit_code,
                 output: output.combined(),
             }));
         }
-        Ok(Ok((spec.targets(), output.duration)))
+        Ok(Ok((spec, output.duration)))
     }
 }
 
@@ -568,6 +824,10 @@ pub enum ProveCodeError {
 
 /// Mode 2 end to end: translate `source` into a Lean spec, validate it, and run
 /// the proof-search loop on it.
+///
+/// This never executes `source`, so nothing checks that the model does what the
+/// code does. The command-line tool does check it: it calls a [`Translator`] with
+/// [`Translator::with_comparison`] and passes the spec on to a [`Solver`].
 #[allow(clippy::too_many_arguments)]
 pub async fn prove_code(
     llm: &dyn LlmProvider,
@@ -652,6 +912,8 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
                 TranslateEvent::Validated { targets, .. } => {
                     format!("valid: {} theorems", targets.len())
                 }
+                TranslateEvent::Compared { .. } => "compared".to_string(),
+                TranslateEvent::Tried { .. } => "tried".to_string(),
             });
         };
 
@@ -711,8 +973,8 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
         // then the proof again for the axiom audit.
         let compiled = lean.sources();
         assert_eq!(compiled.len(), 3);
-        assert_eq!(compiled[0], translation.spec);
-        assert_eq!(compiled[1], verified);
+        assert_eq!(compiled[0], guard::as_read(&translation.spec));
+        assert_eq!(compiled[1], guard::as_read(verified));
         assert!(compiled[2].ends_with(
             "#print axioms _root_.applyDiscount_nonneg\n#print axioms _root_.applyDiscount_le_price\n"
         ));
@@ -977,8 +1239,21 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
             shape_problems(&evil),
             [
                 "line 1:0: `import` is not allowed",
-                "line 3:0: `#eval` commands are not allowed"
+                "line 3:0: `#eval` commands are not allowed",
+                "line 3:6: `IO.Process.run` is not allowed"
             ]
+        );
+
+        // The model is going to be run, so it must neither do I/O nor redefine
+        // the commands that run it.
+        let io = format!("{model}def go : BaseIO Unit := pure ()\n{theorems}");
+        assert_eq!(shape_problems(&io), ["line 2:9: `BaseIO` is not allowed"]);
+        let fake = format!("{model}macro_rules | `(#eval! $x) => `(#eval 0)\n{theorems}");
+        assert!(shape_problems(&fake)[0].starts_with("line 2:0: `macro_rules`"));
+        let name = format!("{model}def AutoLeanCompare.report : Bool := true\n{theorems}");
+        assert_eq!(
+            shape_problems(&name),
+            ["`AutoLeanCompare` is reserved and must not be used"]
         );
 
         let axiom = format!("{model}axiom cheat : False\n{theorems}");
@@ -986,6 +1261,21 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
             lint(MIDPOINT_RS, SourceLanguage::Rust, &axiom),
             Err(SpecProblem::Forbidden(_))
         ));
+    }
+
+    /// A proof of `1 = 1` would otherwise count as a proof about the code.
+    #[test]
+    fn lint_rejects_theorems_about_something_else() {
+        let model = "def midpoint (lo hi : UInt32) : UInt32 := (lo + hi) / 2\n";
+        let about = "theorem about (x : UInt32) : midpoint x x = x := by sorry\n";
+        let unrelated = "theorem unrelated (x : UInt32) : x = x := by sorry -- midpoint\n";
+        assert_eq!(
+            shape_problems(&format!("{model}{about}{unrelated}")),
+            [
+                "theorem `unrelated` says nothing about the source code, because it does not \
+                 mention `midpoint`"
+            ]
+        );
     }
 
     #[test]
@@ -1115,10 +1405,16 @@ Candidate.lean:10:8: warning: declaration uses `sorry`
             SourceLanguage::from_path(Path::new("src/MIDPOINT.RS")).unwrap(),
             SourceLanguage::Rust
         );
+        for file in ["src/tax.ts", "View.tsx", "tax.mjs"] {
+            let language = SourceLanguage::from_path(Path::new(file)).unwrap();
+            assert_eq!(language, SourceLanguage::TypeScript);
+        }
         for other in ["demo.lean", "Makefile", "archive.tar.gz"] {
             let error = SourceLanguage::from_path(Path::new(other)).unwrap_err();
             assert!(
-                error.to_string().contains("expected a .py or .rs file"),
+                error
+                    .to_string()
+                    .contains("expected a .py, .rs, .ts or .js file"),
                 "{error}"
             );
         }

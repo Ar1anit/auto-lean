@@ -35,9 +35,23 @@ pub fn lean_available() -> bool {
                 lean_binary().display()
             );
             eprintln!("note: `lean` not found; tests that need the real compiler are skipped");
+        } else {
+            warm_up();
         }
         works
     })
+}
+
+/// Lets Lean run something. The first time after a while, it takes much longer to load what
+/// that needs than the tests wait for a result.
+fn warm_up() {
+    let name = format!("auto-lean-warm-up-{}.lean", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    std::fs::write(&file, "#eval (1 : Rat) / 3\n").expect("the temporary directory is writable");
+    let _ = std::process::Command::new(lean_binary())
+        .arg(&file)
+        .output();
+    let _ = std::fs::remove_file(&file);
 }
 
 /// Returns from the calling test when Lean is not installed.

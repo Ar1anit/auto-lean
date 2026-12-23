@@ -7,8 +7,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -34,6 +35,15 @@ const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long to wait for the output pipes to close once Lean has exited.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// Ctrl+C and `timeout` end Lean and this program, but not always at the same moment. This is
+/// how long the end of the program may take, so that there is no verdict on an interrupted Lean.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
+
+/// How long Lean may take to load right after its installation. It reads hundreds
+/// of megabytes then, which a virus scanner can stretch beyond any sensible
+/// timeout for a proof.
+const FIRST_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Reasons Lean could not be run at all. A proof that merely fails to compile is
 /// not an error; it is a [`LeanOutput`] with a non-zero exit code.
@@ -113,6 +123,9 @@ pub trait LeanChecker: Send + Sync {
 pub struct LeanRunner {
     binary: PathBuf,
     timeout: Duration,
+    /// Whether Lean has compiled something before, so that a timeout is not
+    /// caused by loading it for the first time.
+    loaded: Arc<AtomicBool>,
 }
 
 impl Default for LeanRunner {
@@ -130,11 +143,13 @@ impl LeanRunner {
         Self {
             binary,
             timeout: DEFAULT_TIMEOUT,
+            loaded: Arc::default(),
         }
     }
 
     pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
         self.binary = binary.into();
+        self.loaded = Arc::default();
         self
     }
 
@@ -165,7 +180,10 @@ impl LeanRunner {
             .to_string();
         if !output.success() || version.is_empty() {
             let detail = match output.combined().trim() {
-                _ if output.timed_out => "`--version` did not answer in time".to_string(),
+                _ if output.timed_out => "`--version` did not answer in time. elan downloads \
+                     Lean when it is first used, so run `lean --version` in a terminal, wait \
+                     until it is done and try again"
+                    .to_string(),
                 "" => format!("`--version` exited with {:?}", output.exit_code),
                 text => text.to_string(),
             };
@@ -179,7 +197,7 @@ impl LeanRunner {
 
     /// Compiles an existing file in place with `lean <path>`.
     pub async fn check_file(&self, path: &Path) -> Result<LeanOutput, LeanError> {
-        self.run(&[path.as_os_str()], self.timeout).await
+        self.compile(path).await
     }
 
     /// Writes `source` to a temporary file and compiles it.
@@ -187,7 +205,24 @@ impl LeanRunner {
         let dir = TempDir::create().map_err(LeanError::TempFile)?;
         let file = dir.path().join(CANDIDATE_FILE);
         std::fs::write(&file, source).map_err(LeanError::TempFile)?;
-        self.run(&[file.as_os_str()], self.timeout).await
+        self.compile(&file).await
+    }
+
+    /// Runs `lean <path>`. If the first run of all exceeds the timeout, Lean is
+    /// given the time to load and the run is repeated.
+    async fn compile(&self, path: &Path) -> Result<LeanOutput, LeanError> {
+        let args = [path.as_os_str()];
+        let loaded = self.loaded.load(Ordering::Relaxed);
+        let mut output = self.run(&args, self.timeout).await?;
+        if output.timed_out && !loaded {
+            let dir = TempDir::create().map_err(LeanError::TempFile)?;
+            let empty = dir.path().join("Empty.lean");
+            std::fs::write(&empty, "").map_err(LeanError::TempFile)?;
+            self.run(&[empty.as_os_str()], FIRST_LOAD_TIMEOUT).await?;
+            output = self.run(&args, self.timeout).await?;
+        }
+        self.loaded.store(true, Ordering::Relaxed);
+        Ok(output)
     }
 
     fn binary_name(&self) -> String {
@@ -223,7 +258,13 @@ impl LeanRunner {
         let stderr = capture(child.stderr.take());
 
         let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(status) => (status.map_err(LeanError::Wait)?.code(), false),
+            Ok(status) => {
+                let status = status.map_err(LeanError::Wait)?;
+                if interrupted(status) {
+                    tokio::time::sleep(INTERRUPT_GRACE).await;
+                }
+                (status.code(), false)
+            }
             Err(_) => {
                 // Best effort: the process may have exited in the meantime.
                 let _ = child.kill().await;
@@ -246,6 +287,11 @@ impl LeanChecker for LeanRunner {
     async fn check(&self, source: &str) -> Result<LeanOutput, LeanError> {
         self.check_source(source).await
     }
+}
+
+/// Whether the process was ended from outside. Windows has an exit code for Ctrl+C.
+fn interrupted(status: ExitStatus) -> bool {
+    status.code().is_none_or(|code| code as u32 == 0xC000_013A)
 }
 
 /// Reads a pipe to the end on a background task, keeping at most
@@ -395,6 +441,45 @@ mod tests {
         drop(first);
         assert!(!path.exists());
         assert!(second.path().is_dir());
+    }
+
+    /// Stands in for Lean and counts its runs. A file with the number `n` hangs
+    /// during the first `n` of them.
+    const SLOW_AT_FIRST: &str = r#"
+fn main() {
+    let log = std::env::current_exe().unwrap().with_extension("log");
+    let run = std::fs::read_to_string(&log).map_or(0, |log| log.len()) + 1;
+    std::fs::write(&log, "x".repeat(run)).unwrap();
+    let file = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+    if file.parse().is_ok_and(|slow: usize| run <= slow) {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+"#;
+
+    #[tokio::test]
+    async fn only_the_first_run_may_be_slow() {
+        let dir = TempDir::create().unwrap();
+        let source = dir.path().join("lean.rs");
+        std::fs::write(&source, SLOW_AT_FIRST).unwrap();
+        let binary = source.with_extension(std::env::consts::EXE_EXTENSION);
+        let rustc = Command::new("rustc")
+            .args(["--edition", "2024", "-o"])
+            .args([&binary, &source])
+            .status()
+            .await
+            .unwrap();
+        assert!(rustc.success());
+        let runs = || std::fs::read_to_string(source.with_extension("log")).map(|log| log.len());
+
+        let runner = LeanRunner::new()
+            .with_binary(&binary)
+            .with_timeout(Duration::from_secs(2));
+        assert!(runner.check_source("1").await.unwrap().success());
+        assert_eq!(runs().unwrap(), 3, "slow, empty file, repeated");
+
+        assert!(runner.check_source("9").await.unwrap().timed_out);
+        assert_eq!(runs().unwrap(), 4, "a later timeout is final");
     }
 
     // The remaining tests stand in a POSIX shell for Lean: `sh <file>` runs the

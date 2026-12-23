@@ -20,7 +20,7 @@ use thiserror::Error;
 
 use crate::lean::{
     AuditOutcome, GuardReport, LeanChecker, LeanDiagnostic, LeanError, LeanOutput, Spec, SpecError,
-    TaintedTheorem, Target, Violation,
+    TaintedTheorem, Target, Violation, guard,
 };
 use llm::{LlmProvider, Message};
 
@@ -563,22 +563,23 @@ impl<'a> Solver<'a> {
         };
 
         // A cheating candidate is turned away here and never compiled.
-        let guard = spec.check(candidate);
-        if !guard.passed() {
-            return Ok(evaluation.rejected(Rejection::Guard(guard.violations)));
+        let report = spec.check(candidate);
+        if !report.passed() {
+            return Ok(evaluation.rejected(Rejection::Guard(report.violations)));
         }
         observer.on_event(&SolveEvent::GuardPassed { iteration });
 
-        let output = self.lean.check(candidate).await?;
+        let as_read = guard::as_read(candidate);
+        let output = self.lean.check(&as_read).await?;
         evaluation.lean_runs += 1;
         evaluation.lean_time = Some(output.duration);
         if output.timed_out {
             return Ok(evaluation.rejected(Rejection::Timeout(output.duration)));
         }
-        let diagnostics = output.diagnostics();
+        let diagnostics = guard::diagnostics_in_source(candidate, &output);
         if !output.success() {
             let (failing, unattributed) =
-                attribute_errors(&diagnostics, &guard, spec.targets().len());
+                attribute_errors(&diagnostics, &report, spec.targets().len());
             evaluation.failing_targets = failing;
             evaluation.unattributed_errors = unattributed;
             return Ok(evaluation.rejected(Rejection::Compile {
@@ -602,7 +603,7 @@ impl<'a> Solver<'a> {
 
         if self.config.axiom_audit {
             if let Some(audit) = spec.axiom_audit() {
-                let audited = format!("{candidate}{}", audit.commands());
+                let audited = format!("{as_read}{}", audit.commands());
                 let output = self.lean.check(&audited).await?;
                 evaluation.lean_runs += 1;
                 let outcome = if output.timed_out {
