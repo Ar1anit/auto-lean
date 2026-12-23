@@ -220,7 +220,7 @@ auto-lean verify proofs/price.lean --source src/price.ts
 
 ## Install
 
-Prerequisites:
+Prerequisites (on a fresh Ubuntu, run `sudo apt install curl git build-essential` first):
 
 - **Lean 4**, installed with [elan](https://lean-lang.org/install/):
 
@@ -234,11 +234,12 @@ Prerequisites:
   ```
 
   Then open a new terminal and run `lean --version`. If Linux does not find it, log out and
-  in again, or run `. ~/.elan/env`. The first call of `lean` downloads the compiler, so let
-  it finish before you use `auto-lean`. The first check after that can take half a minute or
-  more, because Lean is loaded from disk for the first time. Later ones are quick.
+  in again, or run `. ~/.elan/env`. The first call of `lean` downloads the compiler (about
+  1 GB, and more than 3 GB on disk), so let it finish before you use `auto-lean`. The first
+  check after that can take half a minute or more, because Lean is loaded from disk for the
+  first time. Later ones are quick.
 - [**Rust**](https://rustup.rs) 1.85 or newer, to build the tool. On Linux, it needs a C
-  compiler, for example from `build-essential` on Ubuntu.
+  compiler.
 - To compare a Lean model with your code, the language the code is written in: `rustc`,
   Python 3.8 or newer, or for TypeScript and JavaScript [Node.js](https://nodejs.org) 22.18
   or newer. With Node.js 24.12 or newer, the comparison also notices which parts of the code
@@ -251,6 +252,8 @@ Prerequisites:
   key, a Microsoft Foundry resource, or a local OpenAI-compatible server.
 
 ```sh
+git clone https://github.com/Ar1anit/auto-lean
+cd auto-lean
 cargo install --path .          # or: cargo build --release
 ```
 

@@ -226,6 +226,12 @@ fn nobody_has_to_read_to_the_end() {
     let output = program.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+
+    // The exit code stays right if nobody reads the messages.
+    let mut command = auto_lean(&["verify", "no/such/file.lean"]);
+    let mut program = command.stderr(Stdio::piped()).spawn().unwrap();
+    drop(program.stderr.take());
+    assert_eq!(program.wait().unwrap().code(), Some(2));
 }
 
 #[cfg(unix)]
@@ -272,27 +278,32 @@ fn list_goes_on_without_what_it_may_not_read() {
 #[cfg(unix)]
 #[test]
 fn stopping_the_program_stops_lean() {
-    let scratch = Scratch::new("stop");
-    // A shell stands in for Lean, and this for a proof that takes forever.
-    let proof = "while true; do echo . >> alive; sleep 0.05; done\n";
-    std::fs::write(scratch.path("endless.lean"), proof).unwrap();
-    let mut command = auto_lean(&["verify", "endless.lean"]);
-    command.current_dir(&scratch.0).stdout(Stdio::null());
-    let mut program = command.env("AUTO_LEAN_LEAN_BIN", "sh").spawn().unwrap();
-    let alive = || std::fs::metadata(scratch.path("alive")).map_or(0, |file| file.len());
-    let pause = || std::thread::sleep(Duration::from_millis(300));
-    while alive() == 0 {
-        assert_eq!(program.try_wait().unwrap(), None, "it ended too early");
-        pause();
-    }
+    use std::os::unix::process::ExitStatusExt;
 
-    let id = program.id().to_string();
-    assert!(Command::new("kill").arg(id).status().unwrap().success());
-    assert_eq!(program.wait().unwrap().code(), Some(143));
-    pause();
-    let before = alive();
-    pause();
-    assert_eq!(alive(), before, "Lean is still running");
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let scratch = Scratch::new("stop");
+        // A shell stands in for Lean, and this for a proof that takes forever.
+        let proof = "while true; do echo . >> alive; sleep 0.05; done\n";
+        std::fs::write(scratch.path("endless.lean"), proof).unwrap();
+        let mut command = auto_lean(&["verify", "endless.lean"]);
+        command.current_dir(&scratch.0).stdout(Stdio::null());
+        let mut program = command.env("AUTO_LEAN_LEAN_BIN", "sh").spawn().unwrap();
+        let alive = || std::fs::metadata(scratch.path("alive")).map_or(0, |file| file.len());
+        let pause = || std::thread::sleep(Duration::from_millis(300));
+        while alive() == 0 {
+            assert_eq!(program.try_wait().unwrap(), None, "it ended too early");
+            pause();
+        }
+
+        // SAFETY: the program is our own child and still running.
+        assert_eq!(unsafe { libc::kill(program.id() as i32, signal) }, 0);
+        // Otherwise a shell would go on with the next file after Ctrl+C.
+        assert_eq!(program.wait().unwrap().signal(), Some(signal));
+        pause();
+        let before = alive();
+        pause();
+        assert_eq!(alive(), before, "Lean is still running");
+    }
 }
 
 #[test]

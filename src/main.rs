@@ -58,11 +58,17 @@ macro_rules! print {
 macro_rules! println {
     ($($text:tt)*) => { printed(writeln!(std::io::stdout(), $($text)*)) };
 }
+macro_rules! eprint {
+    ($($text:tt)*) => { printed(write!(std::io::stderr(), $($text)*)) };
+}
+macro_rules! eprintln {
+    ($($text:tt)*) => { printed(writeln!(std::io::stderr(), $($text)*)) };
+}
 
 fn printed(result: std::io::Result<()>) {
     if let Err(error) = result {
         let unread = error.kind() == ErrorKind::BrokenPipe;
-        assert!(unread, "failed to write to stdout: {error}");
+        assert!(unread, "failed to print: {error}");
     }
 }
 
@@ -219,7 +225,7 @@ async fn main() -> ExitCode {
         // Ctrl+C ends Lean as well, which must not look like a failed proof.
         biased;
         // Giving up the work ends Lean and the code under test and deletes their files.
-        Ok(code) = tokio::spawn(stopped()) => return ExitCode::from(code),
+        Ok(signal) = tokio::spawn(stopped()) => end_by(signal),
         result = run(cli) => result,
     };
     match result {
@@ -232,8 +238,8 @@ async fn main() -> ExitCode {
 }
 
 /// Waits until the program is told to stop, with Ctrl+C or because its time is up, and
-/// returns the exit code for that.
-async fn stopped() -> u8 {
+/// returns the signal for that.
+async fn stopped() -> i32 {
     #[cfg(unix)]
     let terminated = async {
         use tokio::signal::unix::{SignalKind, signal};
@@ -241,16 +247,28 @@ async fn stopped() -> u8 {
     };
     #[cfg(not(unix))]
     let terminated = std::future::pending::<Option<()>>();
-    let code = tokio::select! {
-        Ok(()) = tokio::signal::ctrl_c() => 130,
-        Some(()) = terminated => 143,
+    let signal = tokio::select! {
+        Ok(()) = tokio::signal::ctrl_c() => 2,
+        Some(()) = terminated => 15,
         else => std::future::pending().await,
     };
     std::thread::spawn(move || {
         std::thread::sleep(STOP_LIMIT);
-        std::process::exit(code.into())
+        end_by(signal)
     });
-    code
+    signal
+}
+
+/// Ends the program by the signal it got. A shell only leaves a loop after Ctrl+C if that is
+/// what ended the program in it; an exit code is not enough.
+fn end_by(signal: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: this takes back the handler and has no other effect on the program.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
@@ -278,7 +296,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             path, spec, json, ..
         } => app.verify(&path, spec.as_deref(), json).await,
         Command::Solve { path, options } => app.solve(&path, &options).await,
-        Command::List { paths, all, json } => list(&paths, all, json),
+        // On a thread of its own, so that it can be stopped at any time.
+        Command::List { paths, all, json } => {
+            tokio::task::spawn_blocking(move || list(&paths, all, json)).await?
+        }
         Command::Guide { topic } => {
             print!("{}", topic.map_or(GUIDE, |Topic::Rounding| ROUNDING));
             Ok(ExitCode::SUCCESS)

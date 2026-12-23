@@ -93,6 +93,7 @@ dependencies = [
  "clap",
  "console",
  "futures-util",
+ "libc",
  "regex",
  "reqwest",
  "serde",
