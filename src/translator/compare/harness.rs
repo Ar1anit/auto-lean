@@ -9,7 +9,7 @@
 pub mod __auto_lean {
     use std::io::Write as _;
 
-    const MAX_TEXT: usize = 1000;
+    const MAX_TEXT: usize = 10_000;
     /// The main thread has 1 MB on Windows and 8 MB on most other systems.
     const STACK: usize = 8 << 20;
 

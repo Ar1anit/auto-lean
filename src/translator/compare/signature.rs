@@ -5,10 +5,18 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::inputs::{Literals, Random, Value};
+use super::patterns;
 use crate::translator::SourceLanguage;
+use crate::translator::typescript::Module;
 
 /// At most this many different numbers are picked up from the source.
 const MAX_LITERALS: usize = 20;
+/// At most this many different strings are, and only short ones.
+const MAX_TEXTS: usize = 12;
+/// How many strings are made from a regular expression.
+const SAMPLES: usize = 4;
+const MAX_TEXT_LENGTH: usize = 40;
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+|[^\w\s]").expect("valid regex"));
 static RUST_FN: LazyLock<Regex> = LazyLock::new(|| {
@@ -27,26 +35,49 @@ static RUST_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+static RUST_USE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^(?:pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::)?(\w+)").expect("valid regex")
+});
+
 /// A type for which inputs can be generated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Type {
-    Scalar(Scalar),
-    List(Scalar),
+    Bool,
+    Int(Integer),
+    /// A number in TypeScript that can have decimals.
+    Decimal,
+    Text,
+    /// A `Date` in TypeScript, which the model has in milliseconds.
+    Date,
+    /// One of these values, as in `'day' | 'week'`.
+    Choice(Vec<Value>),
+    /// A value that can be missing.
+    Optional {
+        ty: Box<Type>,
+        null: bool,
+        undefined: bool,
+    },
+    List(Box<Type>),
+    /// An object in TypeScript, for which the model has the structure `name`.
+    Object {
+        name: String,
+        fields: Vec<(String, Type)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scalar {
-    Bool,
+pub(super) enum Integer {
     /// One of Rust's integer types.
-    Fixed {
-        signed: bool,
-        bits: u32,
-    },
+    Fixed { signed: bool, bits: u32 },
     /// Python's `int`.
     Unbounded,
+    /// A whole number in TypeScript.
+    Safe,
+    /// A natural number in a theorem.
+    Natural,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Parameter {
     pub ty: Type,
     /// Rust only: the function takes `&T` or a slice.
@@ -72,6 +103,7 @@ pub(super) fn blank_out(source: &str, language: SourceLanguage) -> String {
         let hidden = match language {
             SourceLanguage::Rust => rust_hidden(rest, in_word),
             SourceLanguage::Python => python_hidden(rest),
+            SourceLanguage::TypeScript => None,
         };
         let length = hidden.unwrap_or(c.len_utf8());
         for c in rest[..length].chars() {
@@ -216,7 +248,7 @@ fn bracketed(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// What it takes to call the function `name`, or why that is not possible.
+/// What it takes to call the Python or Rust function `name`, or why that is not possible.
 /// `model` has the identifiers in the signature of its Lean model.
 pub(super) fn signature(
     source: &str,
@@ -227,7 +259,7 @@ pub(super) fn signature(
     let blanked = blank_out(source, language);
     let definition = match language {
         SourceLanguage::Rust => &*RUST_FN,
-        SourceLanguage::Python => &*PYTHON_DEF,
+        _ => &*PYTHON_DEF,
     };
     // A later `def` replaces an earlier one of the same name.
     let start = definition
@@ -261,11 +293,11 @@ pub(super) fn signature(
         .enumerate()
         .map(|(position, parameter)| match language {
             SourceLanguage::Rust => rust_parameter(parameter),
-            SourceLanguage::Python => {
+            _ => {
                 // A quoted annotation is only visible in the original text.
                 let at = parameter.as_ptr() as usize - blanked.as_ptr() as usize;
                 let original = &source[at..at + parameter.len()];
-                python_parameter(parameter, original, types.get(position).copied().flatten())
+                python_parameter(parameter, original, types.get(position).cloned().flatten())
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -274,6 +306,80 @@ pub(super) fn signature(
     Ok(Signature {
         parameters,
         signed_result: signed_result(result),
+    })
+}
+
+/// A Python or Rust function at the top level of a file.
+#[derive(Debug)]
+pub(in crate::translator) struct Outline {
+    pub name: String,
+    /// The position of its name in the file.
+    pub start: usize,
+    pub parameters: String,
+    /// What follows the parameters, without comments and strings.
+    pub body: String,
+    /// Why it cannot be called, if that can be told from its text.
+    pub obstacle: Option<String>,
+}
+
+pub(in crate::translator) fn outline(source: &str, language: SourceLanguage) -> Vec<Outline> {
+    let blanked = blank_out(source, language);
+    let (definition, of_the_file) = match language {
+        SourceLanguage::Rust => (&*RUST_FN, refusal(source).or_else(|| missing(&blanked))),
+        _ => (&*PYTHON_DEF, None),
+    };
+    // Python code without annotations works with the types of the model.
+    let model: Vec<String> = ["x", "Int"]
+        .repeat(32)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let functions = definition.captures_iter(&blanked).filter_map(|found| {
+        let name = found.get(1)?;
+        let mut rest = &blanked[found.get(0)?.end()..];
+        if rest.starts_with(['<', '[']) {
+            rest = bracketed(rest)?.1.trim_start();
+        }
+        let (parameters, after) = bracketed(rest).filter(|_| rest.starts_with('('))?;
+        let end = match language {
+            SourceLanguage::Rust => after.find("\n}"),
+            _ => after
+                .match_indices('\n')
+                .map(|(at, _)| at)
+                .find(|at| after[at + 1..].starts_with(|c: char| !c.is_whitespace())),
+        };
+        let body = &after[..end.unwrap_or(after.len())];
+        let next = definition
+            .find(body)
+            .map_or(body.len(), |next| next.start());
+        let of_the_function = || signature(source, language, name.as_str(), &model).err();
+        Some(Outline {
+            name: name.as_str().to_string(),
+            start: name.start(),
+            parameters: one_line(parameters),
+            body: body[..next].to_string(),
+            obstacle: of_the_file.clone().or_else(of_the_function),
+        })
+    });
+    functions.collect()
+}
+
+/// What a Rust file needs besides the standard library. The comparison compiles the file
+/// alone.
+fn missing(blanked: &str) -> Option<String> {
+    let mut roots = RUST_USE.captures_iter(blanked).map(|found| {
+        let root = found.get(1).map_or("", |root| root.as_str());
+        let is_local = ["mod", "enum", "struct", "trait"]
+            .iter()
+            .any(|kind| blanked.contains(&format!("{kind} {root}")));
+        (root, is_local)
+    });
+    let (root, _) = roots.find(|(root, is_local)| {
+        !is_local && !matches!(*root, "std" | "core" | "alloc" | "self")
+    })?;
+    Some(match root {
+        "crate" | "super" => "the file needs other files of its crate".to_string(),
+        root => format!("the file needs the crate `{root}`"),
     })
 }
 
@@ -305,17 +411,17 @@ fn rust_type(tokens: &[&str]) -> Option<Parameter> {
         rest => (false, rest),
     };
     let ty = match tokens {
-        ["[", item, "]"] if by_reference => Type::List(rust_scalar(item)?),
-        ["Vec", "<", item, ">"] => Type::List(rust_scalar(item)?),
-        [item] => Type::Scalar(rust_scalar(item)?),
+        ["[", item, "]"] if by_reference => Type::List(Box::new(rust_scalar(item)?)),
+        ["Vec", "<", item, ">"] => Type::List(Box::new(rust_scalar(item)?)),
+        [item] => rust_scalar(item)?,
         _ => return None,
     };
     Some(Parameter { ty, by_reference })
 }
 
-fn rust_scalar(name: &str) -> Option<Scalar> {
+fn rust_scalar(name: &str) -> Option<Type> {
     if name == "bool" {
-        return Some(Scalar::Bool);
+        return Some(Type::Bool);
     }
     let signed = name.starts_with('i');
     let bits = match name.strip_prefix(['i', 'u'])? {
@@ -326,14 +432,14 @@ fn rust_scalar(name: &str) -> Option<Scalar> {
         "128" => 128,
         _ => return None,
     };
-    Some(Scalar::Fixed { signed, bits })
+    Some(Type::Int(Integer::Fixed { signed, bits }))
 }
 
 fn signed_result(result: &str) -> Option<bool> {
     let words = tokens(result);
     let scalars: Vec<_> = words.iter().filter_map(|word| rust_scalar(word)).collect();
     let mut signs = scalars.iter().filter_map(|scalar| match scalar {
-        Scalar::Fixed { signed, .. } => Some(*signed),
+        Type::Int(Integer::Fixed { signed, .. }) => Some(*signed),
         _ => None,
     });
     match signs.next() {
@@ -382,17 +488,17 @@ fn python_type(mut tokens: &[&str]) -> Option<Type> {
     }
     match tokens {
         ["list" | "List" | "Sequence" | "Iterable", "[", item, "]"] => {
-            Some(Type::List(python_scalar(item)?))
+            Some(Type::List(Box::new(python_scalar(item)?)))
         }
-        [item] => Some(Type::Scalar(python_scalar(item)?)),
+        [item] => python_scalar(item),
         _ => None,
     }
 }
 
-fn python_scalar(name: &str) -> Option<Scalar> {
+fn python_scalar(name: &str) -> Option<Type> {
     match name {
-        "int" => Some(Scalar::Unbounded),
-        "bool" => Some(Scalar::Bool),
+        "int" => Some(Type::Int(Integer::Unbounded)),
+        "bool" => Some(Type::Bool),
         _ => None,
     }
 }
@@ -402,8 +508,8 @@ fn python_scalar(name: &str) -> Option<Scalar> {
 fn model_types(model: &[String]) -> Vec<Option<Type>> {
     let is_type = |word: &str| word.starts_with(char::is_uppercase);
     let scalar = |word: &str| match word {
-        "Int" => Some(Scalar::Unbounded),
-        "Bool" => Some(Scalar::Bool),
+        "Int" => Some(Type::Int(Integer::Unbounded)),
+        "Bool" => Some(Type::Bool),
         _ => None,
     };
     let mut types = Vec::new();
@@ -419,8 +525,8 @@ fn model_types(model: &[String]) -> Vec<Option<Type>> {
         }
         // The last group also has the result type.
         let ty = match words_of_type.as_slice() {
-            ["List" | "Array", item, ..] => scalar(item).map(Type::List),
-            [item, ..] => scalar(item).map(Type::Scalar),
+            ["List" | "Array", item, ..] => scalar(item).map(|item| Type::List(Box::new(item))),
+            [item, ..] => scalar(item),
             [] => None,
         };
         types.extend(std::iter::repeat_n(ty, names));
@@ -428,9 +534,68 @@ fn model_types(model: &[String]) -> Vec<Option<Type>> {
     types
 }
 
-/// The different integers written in the file, in order. Bugs tend to sit at the
-/// numbers the code itself mentions.
-pub(super) fn literals(source: &str, language: SourceLanguage) -> Vec<u128> {
+/// The different numbers and strings written in the file, in order. Bugs tend to sit at
+/// the numbers the code itself mentions.
+pub(super) fn literals(source: &str, language: SourceLanguage) -> Literals {
+    if language != SourceLanguage::TypeScript {
+        return Literals {
+            numbers: integers(source, language),
+            ..Literals::default()
+        };
+    }
+    let module = Module::read(source);
+    let mut literals = Literals {
+        has_dates: module.has_dates(),
+        ..Literals::default()
+    };
+    for product in module.numbers() {
+        let factors = product.iter().map(|text| javascript_number(text));
+        let Some(value) = factors.product::<Option<f64>>() else {
+            continue;
+        };
+        let billionths = (value * 1e9).round();
+        if value.fract() == 0.0 && value < 1e15 {
+            push_new(&mut literals.numbers, value as u128, MAX_LITERALS);
+        } else if (value * 1e9 - billionths).abs() < 1e-3 && billionths < 1e15 {
+            push_new(&mut literals.decimals, billionths as i128, MAX_LITERALS);
+        }
+    }
+    for text in module
+        .strings()
+        .filter(|text| text.len() <= MAX_TEXT_LENGTH)
+    {
+        push_new(&mut literals.texts, text.to_string(), MAX_TEXTS);
+    }
+    let mut random = Random::new(3);
+    for pattern in module.patterns() {
+        for text in patterns::samples(pattern, SAMPLES, &mut random) {
+            push_new(&mut literals.samples, text, MAX_TEXTS);
+        }
+    }
+    literals
+}
+
+fn push_new<T: PartialEq>(found: &mut Vec<T>, value: T, limit: usize) {
+    if found.len() < limit && !found.contains(&value) {
+        found.push(value);
+    }
+}
+
+fn javascript_number(text: &str) -> Option<f64> {
+    let digits = text.replace('_', "").to_ascii_lowercase();
+    let digits = digits.trim_end_matches('n');
+    let radix = [("0x", 16), ("0b", 2), ("0o", 8)];
+    let special = radix.iter().find_map(|(prefix, radix)| {
+        let digits = digits.strip_prefix(prefix)?;
+        u64::from_str_radix(digits, *radix).ok()
+    });
+    match special {
+        Some(number) => Some(number as f64),
+        None => digits.parse().ok(),
+    }
+}
+
+fn integers(source: &str, language: SourceLanguage) -> Vec<u128> {
     let blanked = blank_out(source, language);
     let mut found = Vec::new();
     for literal in LITERAL.captures_iter(&blanked) {
@@ -472,14 +637,19 @@ mod tests {
     use super::SourceLanguage::{Python, Rust};
     use super::*;
 
-    const U32: Scalar = Scalar::Fixed {
+    const U32: Type = Type::Int(Integer::Fixed {
         signed: false,
         bits: 32,
-    };
+    });
+    const INT: Type = Type::Int(Integer::Unbounded);
+
+    fn list(item: Type) -> Type {
+        Type::List(Box::new(item))
+    }
 
     fn types(source: &str, language: SourceLanguage, name: &str) -> Result<Vec<Type>, String> {
         signature(source, language, name, &[])
-            .map(|found| found.parameters.iter().map(|p| p.ty).collect())
+            .map(|found| found.parameters.into_iter().map(|p| p.ty).collect())
     }
 
     #[test]
@@ -525,11 +695,11 @@ fn owned(xs: Vec<bool>, x: &u8) -> u128 { 1 }
             total.parameters,
             [
                 Parameter {
-                    ty: Type::List(U32),
+                    ty: list(U32),
                     by_reference: true
                 },
                 Parameter {
-                    ty: Type::Scalar(Scalar::Fixed {
+                    ty: Type::Int(Integer::Fixed {
                         signed: true,
                         bits: 64
                     }),
@@ -539,7 +709,7 @@ fn owned(xs: Vec<bool>, x: &u8) -> u128 { 1 }
         );
         assert_eq!(total.signed_result, Some(true));
         let owned = signature(source, Rust, "owned", &[]).unwrap();
-        assert_eq!(owned.parameters[0].ty, Type::List(Scalar::Bool));
+        assert_eq!(owned.parameters[0].ty, list(Type::Bool));
         assert_eq!(owned.signed_result, Some(false));
 
         let reason = |name| types(source, Rust, name).unwrap_err();
@@ -575,28 +745,20 @@ class Cart:
 "#;
         assert_eq!(
             types(source, Python, "first").unwrap(),
-            [Type::List(Scalar::Unbounded), Type::Scalar(Scalar::Bool)]
+            [list(INT), Type::Bool]
         );
         let with_model = |name, model: &str| -> Vec<Type> {
             let model: Vec<_> = model.split(' ').map(str::to_string).collect();
             let found = signature(source, Python, name, &model).unwrap();
-            found.parameters.iter().map(|p| p.ty).collect()
+            found.parameters.into_iter().map(|p| p.ty).collect()
         };
         assert_eq!(
             with_model("one", "xs List Int k Int ys Array Bool Int"),
-            [
-                Type::List(Scalar::Unbounded),
-                Type::Scalar(Scalar::Unbounded),
-                Type::List(Scalar::Bool)
-            ]
+            [list(INT), INT, list(Type::Bool)]
         );
         assert_eq!(
             with_model("last", "a Int b List Bool c Int Int"),
-            [
-                Type::Scalar(Scalar::Unbounded),
-                Type::List(Scalar::Bool),
-                Type::Scalar(Scalar::Unbounded)
-            ]
+            [INT, list(Type::Bool), INT]
         );
 
         let reason = |name| types(source, Python, name).unwrap_err();
@@ -612,7 +774,14 @@ class Cart:
     fn finds_the_numbers_in_the_code() {
         let source =
             "const MAX: u32 = 10_000u32; // 77\nx1 + 0xFF_u8 as u32 + 0b101 + 10_000 + 0.5";
-        assert_eq!(literals(source, Rust), [10_000, 255, 5, 0]);
+        assert_eq!(literals(source, Rust).numbers, [10_000, 255, 5, 0]);
+
+        let source = "const DAY = 24 * 60 * 60 * 1000; // 77\n\
+                      f(0xff, 1_0, 0.85, 1e3, 0.00001, 5n, 1.5 * 2, 'week', \"week\", '')";
+        let found = literals(source, SourceLanguage::TypeScript);
+        assert_eq!(found.numbers, [86_400_000, 255, 10, 1000, 5, 3]);
+        assert_eq!(found.decimals, [850_000_000, 10_000]);
+        assert_eq!(found.texts, ["week", ""]);
     }
 
     #[test]

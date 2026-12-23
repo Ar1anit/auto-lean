@@ -1,5 +1,5 @@
 //! Tests of the `auto-lean` binary itself: argument handling, exit codes, and
-//! the three commands end to end.
+//! the commands end to end.
 //!
 //! The first half needs neither Lean nor a network. The second half replays
 //! scripted model answers through the real `lean` binary, with `--provider mock`
@@ -99,10 +99,18 @@ fn text(path: &Path) -> &str {
 // -- no Lean required --------------------------------------------------------
 
 #[test]
-fn help_lists_the_three_commands() {
+fn help_lists_the_commands() {
     let (code, stdout, _) = run(auto_lean(&["--help"]));
     assert_eq!(code, 0);
-    for expected in ["verify", "solve", "prove-code", "--lean-bin", "Exit status"] {
+    for expected in [
+        "verify",
+        "solve",
+        "prove-code",
+        "list",
+        "run `auto-lean guide` first",
+        "--lean-bin",
+        "Exit status",
+    ] {
         assert!(
             stdout.contains(expected),
             "--help does not mention {expected:?}:\n{stdout}"
@@ -132,6 +140,79 @@ fn help_lists_the_three_commands() {
     assert_eq!(
         stdout.trim(),
         format!("auto-lean {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+/// An agent has nothing but this text to go by.
+#[test]
+fn the_guide_describes_the_real_interface() {
+    let (code, guide, _) = run(auto_lean(&["guide"]));
+    assert_eq!(code, 0);
+    assert!(guide.starts_with("---\nname: auto-lean\ndescription: "));
+    let (_, help, _) = run(auto_lean(&["verify", "--help"]));
+    for option in ["--source", "--json"] {
+        assert!(guide.contains(option) && help.contains(option), "{option}");
+    }
+    assert!(guide.contains("auto-lean list ") && guide.contains("auto-lean guide rounding"));
+    let (code, rounding, _) = run(auto_lean(&["guide", "rounding"]));
+    assert_eq!(code, 0);
+    assert!(rounding.contains("\ntheorem double_close "));
+    use auto_lean::translator::check::CheckStatus::*;
+    for status in [
+        Rejected,
+        Differs,
+        Refuted,
+        Failed,
+        Incomplete,
+        NotCompared,
+        Verified,
+    ] {
+        let name = serde_json::to_string(&status).unwrap();
+        let row = format!("| `{}` |", name.trim_matches('"'));
+        assert!(guide.contains(&row), "the guide does not explain {name}");
+    }
+}
+
+#[test]
+fn list_finds_the_calculations_of_a_project() {
+    let scratch = Scratch::new("list");
+    let calculation = "import { VAT } from './vat';\n\
+                       export const net = (gross: number) => gross / 1.19;\n\
+                       export const tax = (net: number) => net * VAT;\n";
+    for file in [
+        "src/shop/tax.ts",
+        "src/shop/tax.spec.ts",
+        "src/node_modules/shop/tax.js",
+        ".next/tax.js",
+    ] {
+        let path = scratch.path(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, calculation).unwrap();
+    }
+    std::fs::write(scratch.path("half.py"), "def half(n):\n    return n // 2\n").unwrap();
+
+    let list = |options: &[&str]| {
+        let mut command = auto_lean(&["list"]);
+        command.args(options).current_dir(&scratch.0);
+        let (code, stdout, stderr) = run(command);
+        assert_eq!(code, 0, "{stderr}");
+        stdout.replace('\\', "/")
+    };
+    assert_eq!(
+        list(&[]),
+        "half.py\n     1  half(n)\nsrc/shop/tax.ts\n     2  net(gross: number)\n\n\
+         2 calculations in 2 files can be checked. For 1 more, something is in the way; see --all.\n\
+         Calculations inside classes and other functions are not listed.\n"
+    );
+    let all = list(&["--all", "src"]);
+    assert!(
+        all.contains("     3  tax(net: number)\n          it needs `VAT` from './vat'\n"),
+        "{all}"
+    );
+    let as_json: Value = serde_json::from_str(&list(&["--json", "src/shop/tax.ts"])).unwrap();
+    assert_eq!(
+        as_json,
+        json!([{ "file": "src/shop/tax.ts", "name": "net", "line": 2, "parameters": "gross: number" }])
     );
 }
 
@@ -172,10 +253,41 @@ fn missing_input_files_are_reported() {
 }
 
 #[test]
-fn prove_code_only_accepts_python_and_rust() {
+fn prove_code_only_accepts_known_languages() {
     let (code, _, stderr) = run(auto_lean(&["prove-code", "examples/demo.lean"]));
     assert_eq!(code, 2);
-    assert!(stderr.contains("expected a .py or .rs file"), "{stderr}");
+    assert!(
+        stderr.contains("expected a .py, .rs, .ts or .js file"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_file_with_several_functions_needs_a_choice() {
+    let scratch = Scratch::new("choice");
+    let source = scratch.path("tax.ts");
+    let code = "const net = (g: number) => g / 1.19;\nexport function gross(n: number) { return n * 1.19; }\n";
+    std::fs::write(&source, code).unwrap();
+    let choose = |function: &[&str]| {
+        let mut args = vec!["prove-code", text(&source), "--provider", "mock"];
+        args.extend(function);
+        let (code, _, stderr) = run(auto_lean(&args));
+        assert_eq!(code, 2, "{stderr}");
+        stderr
+    };
+    let several = choose(&[]);
+    assert!(
+        several.contains("choose one with --function: net, gross"),
+        "{several}"
+    );
+    let unknown = choose(&["--function", "tax"]);
+    assert!(
+        unknown.contains("no function `tax` at the top level of the file; it has net, gross"),
+        "{unknown}"
+    );
+    // The choice is made; what is missing now is the model.
+    let chosen = choose(&["--function", "net"]);
+    assert!(chosen.contains("AUTO_LEAN_MOCK_SCRIPT"), "{chosen}");
 }
 
 #[test]
@@ -387,8 +499,6 @@ fn prove_code_catches_the_midpoint_overflow() {
             "examples/midpoint_bug.rs",
             "--provider",
             "mock",
-            "--max-iters",
-            "3",
         ],
     );
     let (code, stdout, stderr) = run(command);
@@ -397,16 +507,18 @@ fn prove_code_catches_the_midpoint_overflow() {
         stdout.is_empty(),
         "an unproven spec must not be printed as a result: {stdout}"
     );
+    assert!(
+        !stderr.contains("Proving"),
+        "nobody can prove what is false: {stderr}"
+    );
     for expected in [
         "input  examples/midpoint_bug.rs (Rust)",
         "spec   ✓ 2 theorems",
         "model  ✓ does what `midpoint` does on ",
         "def midpoint (lo hi : UInt32) : UInt32 :=",
-        "NOT VERIFIED no accepted proof after 3 iterations",
-        "✗ theorem `midpoint_ge_lo`: not proven",
-        "✓ theorem `midpoint_le_hi`: proof accepted by Lean",
-        "a + b ≥ 4294967296",
-        "Model's note (not verified): `midpoint_ge_lo` is false as stated.",
+        "trial  ✗ `midpoint_ge_lo` is false: lo = 2147483648, hi = 2147483648",
+        "trial  ✓ `midpoint_le_hi` holds in ",
+        "NOT VERIFIED `midpoint_ge_lo` is false, for example with lo = 2147483648, hi = 2147483648",
     ] {
         assert!(
             stderr.contains(expected),
@@ -471,20 +583,18 @@ fn prove_code_rejects_models_that_hide_the_bug() {
             "examples/midpoint_bug.rs",
             "--provider",
             "mock",
-            "--max-iters",
-            "3",
         ],
     ));
     assert_eq!(code, 1, "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     let mut rest = stderr.as_str();
     for expected in [
-        "model  ✗ the model does not do what the code does",
+        "model  ✗ the model does not do what the code does on ",
         "midpoint(1, 0) returns 0, but the model returns 2147483648",
         "model  ✗ the model does not do what the code does",
         "but the model cannot be run: it needs more arguments than the code",
         "model  ✓ does what `midpoint` does on ",
-        "NOT VERIFIED no accepted proof after 3 iterations",
+        "NOT VERIFIED `midpoint_ge_lo` is false",
     ] {
         let (_, after) = rest
             .split_once(expected)
@@ -549,6 +659,174 @@ theorem share_nothing (people : Int) : share 0 people = 0 := by sorry
     }
 }
 
+/// The way for agents: they write the Lean file, and no model has to be asked.
+#[test]
+fn verify_checks_a_proof_about_typescript() {
+    require_lean!();
+    let proof = "examples/progress.proof.lean";
+    let verify = |source: &str, more: &[&str]| {
+        let mut args = vec!["verify", proof, "--source", source];
+        args.extend(more);
+        run(auto_lean(&args))
+    };
+    let (code, stdout, _) = verify("examples/progress_fixed.ts", &[]);
+    if stdout.contains("Node.js 22.18 or newer was not found") {
+        assert_eq!(code, 1, "what was not compared is not verified");
+        eprintln!("skipped: this test needs Node.js");
+        return;
+    }
+    assert_eq!(code, 0, "{stdout}");
+    for expected in [
+        "guard   PASS",
+        "model   PASS  does what `progress` does on ",
+        "lean    PASS",
+        "axioms  PASS",
+        "✓ proven: progress_bounds (done total : Int) (h₀ : 0 ≤ done) (h₁ : done ≤ total) : \
+         0 ≤ progress done total ∧ progress done total ≤ 100",
+        "VERIFIED  examples/progress.proof.lean",
+        "(tested, not proven)",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in:\n{stdout}"
+        );
+    }
+
+    // The same formula in another order: 57.5 percent become 57. This only happens for a
+    // few of the thousands of inputs.
+    let (code, stdout, _) = verify("examples/progress.ts", &["--json"]);
+    assert_eq!(code, 1, "{stdout}");
+    let report: Value = serde_json::from_str(&stdout).expect("--json prints JSON");
+    assert_eq!(report["status"], "differs");
+    let different = &report["model"]["different"];
+    assert_eq!(
+        different["examples"][0],
+        json!({ "call": "progress(23, 40)", "code": "57", "model": "58" })
+    );
+    let [count, inputs] = ["count", "inputs"].map(|key| different[key].as_u64().unwrap());
+    assert!(count < 100 && inputs > 5000, "{different}");
+    assert_eq!(report["theorems"][0]["about"], json!(["progress"]));
+    assert_eq!(report["theorems"][0]["proven"], true);
+    assert_eq!(report["lean"]["passed"], true);
+}
+
+/// What a function gets from other files of the project comes along.
+#[test]
+fn verify_follows_imports() {
+    require_lean!();
+    let scratch = Scratch::new("imports");
+    for (file, text) in [
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+        ),
+        (
+            "src/tax/rates.ts",
+            "export enum Kind { Food = 'food', Other = 'other' }\n\
+             const RATES = { [Kind.Food]: 7, [Kind.Other]: 19 };\n\
+             export const rateOf = (kind: Kind) => RATES[kind];\n",
+        ),
+        (
+            "src/price.ts",
+            "import { Kind, rateOf } from '@/tax/rates';\n\
+             export const tax = (net: number, kind: Kind) => Math.round((net * rateOf(kind)) / 100);\n",
+        ),
+        (
+            "tax.lean",
+            "def rateOf (kind : String) : Int := if kind = \"food\" then 7 else 19\n\
+             def tax (net : Int) (kind : String) : Int := (2 * (net * rateOf kind) + 100) / 200\n\
+             theorem none_on_nothing (kind : String) : tax 0 kind = 0 := by unfold tax; omega\n",
+        ),
+    ] {
+        let path = scratch.path(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let (proof, source) = (scratch.path("tax.lean"), scratch.path("src/price.ts"));
+    let verify = || {
+        run(auto_lean(&[
+            "verify",
+            text(&proof),
+            "--source",
+            text(&source),
+        ]))
+    };
+    let (code, stdout, stderr) = verify();
+    if stdout.contains("Node.js 22.18 or newer was not found") {
+        eprintln!("skipped: this test needs Node.js");
+        return;
+    }
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("does what `tax` does on "), "{stdout}");
+
+    // Somebody changes the other file.
+    let rates = scratch.path("src/tax/rates.ts");
+    let changed = std::fs::read_to_string(&rates).unwrap().replace("7,", "8,");
+    std::fs::write(&rates, changed).unwrap();
+    let (code, stdout, _) = verify();
+    assert_eq!(code, 1, "{stdout}");
+    assert!(
+        stdout.contains("DIFFERS") && stdout.contains(", \"food\") returns "),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn verify_shows_values_for_which_a_theorem_is_false() {
+    require_lean!();
+    let scratch = Scratch::new("refuted");
+    let proof = scratch.path("midpoint.lean");
+    std::fs::write(
+        &proof,
+        "def midpoint (lo hi : UInt32) : UInt32 := (lo + hi) / 2\n\n\
+         theorem not_below (lo hi : UInt32) (h : lo ≤ hi) : lo ≤ midpoint lo hi := by sorry\n",
+    )
+    .unwrap();
+    let source = ["--source", "examples/midpoint_bug.rs", "--json"];
+    let (code, stdout, _) = run(auto_lean(
+        &[&["verify", text(&proof)], &source[..]].concat(),
+    ));
+    assert_eq!(code, 1, "{stdout}");
+    let report: Value = serde_json::from_str(&stdout).expect("--json prints JSON");
+    assert_eq!(report["status"], "refuted");
+    assert_eq!(
+        report["theorems"][0]["counterexample"],
+        "lo = 2147483648, hi = 2147483648 (then it says 2147483648 ≤ 0)"
+    );
+    assert!(
+        report["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("`not_below` is false")
+    );
+    assert_eq!(report["lean"]["diagnostics"][0]["file"], text(&proof));
+}
+
+#[test]
+fn verify_does_not_run_code_unless_it_may() {
+    require_lean!();
+    let verify = |source: &str| {
+        let proof = "examples/progress.proof.lean";
+        run(auto_lean(&[
+            "verify", proof, "--source", source, "--no-run",
+        ]))
+    };
+    // Only running it would show that this one rounds differently, so nobody can say that
+    // it is verified.
+    let (code, stdout, _) = verify("examples/progress.ts");
+    assert_eq!(code, 1, "{stdout}");
+    assert!(
+        stdout.contains("NOT COMPARED") && stdout.contains("because of --no-run"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("proven: progress_bounds"), "{stdout}");
+    assert!(!stdout.contains("model   PASS"), "{stdout}");
+
+    let (code, _, stderr) = run(auto_lean(&["verify", "examples/demo.lean", "--no-run"]));
+    assert_eq!(code, 2, "--no-run says nothing without --source");
+    assert!(stderr.contains("--source"), "{stderr}");
+}
+
 #[test]
 fn no_run_leaves_the_source_code_alone() {
     require_lean!();
@@ -609,16 +887,11 @@ fn spec_only_stops_after_the_translation() {
 #[test]
 fn running_out_of_scripted_replies_is_an_error_not_a_verdict() {
     require_lean!();
-    // The bug fixture holds three proof attempts; the default asks for five.
-    let command = replay(
-        "tests/fixtures/midpoint_bug.replay.md",
-        &[
-            "prove-code",
-            "examples/midpoint_bug.rs",
-            "--provider",
-            "mock",
-        ],
-    );
+    let scratch = Scratch::new("one-reply");
+    let script = scratch.path("one.replay.md");
+    std::fs::write(&script, "```lean\ntheorem x : 1 = 1 := rfl\n```\n").unwrap();
+    let mut command = auto_lean(&["solve", "examples/demo.lean", "--provider", "mock"]);
+    command.env("AUTO_LEAN_MOCK_SCRIPT", &script);
     let (code, _, stderr) = run(command);
     assert_eq!(code, 2);
     assert!(

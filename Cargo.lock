@@ -92,6 +92,7 @@ dependencies = [
  "async-trait",
  "clap",
  "console",
+ "futures-util",
  "regex",
  "reqwest",
  "serde",

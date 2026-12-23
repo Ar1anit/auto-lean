@@ -1,4 +1,4 @@
-//! Prompt templates for turning a Python or Rust function into a Lean 4 spec.
+//! Prompt templates for turning a Python, Rust or TypeScript function into a Lean 4 spec.
 //!
 //! The most important text in this file is [`TYPE_FIDELITY_RULE`]. A model that
 //! translates a Rust `u32` to Lean's unbounded `Nat` produces a spec in which
@@ -41,9 +41,56 @@ type, even when the values are expected to be non-negative.
 agree with Lean's `/` and `%` on `Int`; otherwise use `Int.fdiv` and `Int.fmod`.
 ";
 
+/// The same for TypeScript and JavaScript, whose only number type needs more care.
+pub const TYPESCRIPT_RULE: &str = "\
+## Strict type-fidelity rule
+Every parameter of the model must have the type that belongs to the one in the source.
+
+| TypeScript type                             | Lean 4 type                                  |
+|---------------------------------------------|----------------------------------------------|
+| `number` that is always whole               | `Int`                                        |
+| `number` that can have decimals             | `Rat`                                        |
+| `boolean`                                   | `Bool`                                       |
+| `string`, also a union of string literals   | `String`                                     |
+| `Date`                                      | `Int`, the milliseconds since 1970           |
+| `T | null`, `T | undefined`, `x?: T`        | `Option T`                                   |
+| `T[]`, `readonly T[]`                       | `List T`                                     |
+| an object                                   | a `structure` with the same field names, each field on its own line |
+
+- A `number` is never `Nat` and never a fixed-width type: it can be negative, and it does \
+not wrap around.
+- `/` is exact division, also between whole numbers: `7 / 2` is 3.5. For whole numbers and \
+`b > 0`, `Math.floor(a / b)` is `a / b` on `Int`, `Math.ceil(a / b)` is `(a + b - 1) / b`, and \
+`Math.round(a / b)` is `(2 * a + b) / (2 * b)`, because JavaScript rounds halves up. That is the \
+form to prefer. For `x : Rat`, they are `x.floor`, `x.ceil` and `(x + 1 / 2).floor`.
+- `a % b` is `Int.tmod a b`: the result has the sign of `a`.
+- `null` and `undefined` are both `none`. An object the function returns becomes a \
+structure, or `Option` of one.
+- Where JavaScript returns `NaN` or `Infinity`, the model may return anything. Such inputs \
+are reported, but do not count as a difference.
+- Results of type `Rat` only have to agree in the first 12 digits. Results of type `Int` have \
+to be equal. So a model with exact arithmetic is refused if the code rounds the wrong way, as \
+`Math.round((23 / 40) * 100)` does: it returns 57, although 57.5 rounds to 58. Do not imitate \
+such an error. Reply `UNSUPPORTED:` with the call, both results, and how to calculate it \
+exactly, usually by multiplying before dividing.
+";
+
+/// The type-fidelity rule for a language.
+pub fn type_rule(language: SourceLanguage) -> &'static str {
+    match language {
+        SourceLanguage::Python | SourceLanguage::Rust => TYPE_FIDELITY_RULE,
+        SourceLanguage::TypeScript => TYPESCRIPT_RULE,
+    }
+}
+
 /// System prompt for the translation step.
 pub fn system_prompt(language: SourceLanguage, lean_version: Option<&str>) -> String {
     let toolchain = lean_version.unwrap_or("a recent Lean 4 release");
+    let type_rule = type_rule(language);
+    let structures = match language {
+        SourceLanguage::TypeScript => "",
+        _ => ", and a tuple rather than a structure of your own",
+    };
     let language = language.name();
     format!(
         "\
@@ -61,7 +108,7 @@ Translate what the code does, not what it was probably meant to do: never repair
 bug, and never rewrite an expression into one you consider equivalent. The model is run \
 against the code on many inputs, including extreme ones, and has to return the same results. \
 So it must be computable and take no extra parameters such as fuel or hypotheses. Use `Bool` \
-rather than `Prop` for a truth value, and a tuple rather than a structure of your own.
+rather than `Prop` for a truth value{structures}.
 2. The invariants: {MIN_THEOREMS} or {MAX_THEOREMS} `theorem` statements about the model, \
 each ending in `:= by sorry`. Do not prove them.
 
@@ -75,12 +122,13 @@ mention its name. Prefer several simple theorems to one large conjunction.
 - Keep the statements within reach of Lean's core automation (`omega`, `simp`, `decide`, \
 `grind`, `induction`): linear arithmetic, and at most one product of two variables.
 
-{TYPE_FIDELITY_RULE}
+{type_rule}
 ## Answer format
 Reply with the Lean file in a single ```lean code block and nothing else.
 - Use `sorry` only as the proof of the theorems; every definition must be complete.
 - Do not use `axiom`, `unsafe`, `partial`, `implemented_by`, `extern`, `import`, `IO`, \
-`notation`, `macro` and other syntax extensions, or `#eval` and other `#` commands.
+`instance`, `attribute`, `variable`, `notation`, `macro` and other syntax extensions, \
+interpolated strings such as `s!\"...\"`, or `#eval` and other `#` commands.
 - If the function cannot be modelled faithfully under these rules (floating point, I/O, \
 shared mutable state, loops without an obvious bound), reply with a single line that starts \
 with `UNSUPPORTED:` and gives the reason instead.
@@ -88,11 +136,20 @@ with `UNSUPPORTED:` and gives the reason instead.
     )
 }
 
-/// The user message carrying the source code.
-pub fn translation_prompt(language: SourceLanguage, file_name: &str, source: &str) -> String {
+/// The user message carrying the source code, and the function in it that matters if
+/// there are others.
+pub fn translation_prompt(
+    language: SourceLanguage,
+    file_name: &str,
+    source: &str,
+    function: Option<&str>,
+) -> String {
+    let what = match function {
+        Some(function) => format!("the {} function `{function}`", language.name()),
+        None => format!("this {} function", language.name()),
+    };
     format!(
-        "Translate this {} function from `{file_name}` into a Lean 4 model with invariants.\n\n```{}\n{}\n```\n",
-        language.name(),
+        "Translate {what} from `{file_name}` into a Lean 4 model with invariants.\n\n```{}\n{}\n```\n",
         language.fence(),
         source.trim_end()
     )
@@ -162,12 +219,13 @@ pub fn rejection_feedback(problem: &SpecProblem, spec: &str) -> String {
              simple and structurally recursive.\n",
             elapsed.as_secs_f64()
         ),
-        SpecProblem::Differs(mismatches) => {
-            let mut text = String::from(
-                "The source code and the model were run on the same inputs, and they do not do \
-                 the same:\n\n",
+        SpecProblem::Differs(differences) => {
+            let mut text = format!(
+                "The source code and the model were run on the same inputs, and on {} of {} they do \
+                 not do the same:\n\n",
+                differences.count, differences.inputs
             );
-            for mismatch in mismatches {
+            for mismatch in &differences.examples {
                 let _ = writeln!(text, "- {mismatch}");
             }
             text.push_str(
@@ -175,11 +233,15 @@ pub fn rejection_feedback(problem: &SpecProblem, spec: &str) -> String {
                  overflow, rounding and anything else that looks like a mistake. If the code has a \
                  bug, the model must have the same bug; the theorems are there to expose it.\n",
             );
-            if mismatches.iter().any(|mismatch| mismatch.model.is_err()) {
+            if differences
+                .examples
+                .iter()
+                .any(|mismatch| mismatch.model.is_err())
+            {
                 text.push_str(
                     "The model must also be computable and take exactly the parameters of the source \
-                     function, in the same order. Use `Bool` rather than `Prop`, and a tuple rather \
-                     than a structure of your own.\n",
+                     function, in the same order. Use `Bool` rather than `Prop`, and only return \
+                     types the code can return as well.\n",
                 );
             }
             text
@@ -195,7 +257,7 @@ pub fn rejection_feedback(problem: &SpecProblem, spec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translator::Mismatch;
+    use crate::translator::{Differences, Mismatch};
     use std::time::Duration;
 
     #[test]
@@ -206,6 +268,9 @@ mod tests {
             assert!(prompt.contains(language.name()));
             assert!(prompt.contains("Lean (version 4.36.0)"));
         }
+        let prompt = system_prompt(SourceLanguage::TypeScript, None);
+        assert!(prompt.contains(TYPESCRIPT_RULE) && !prompt.contains(TYPE_FIDELITY_RULE));
+        assert!(!prompt.contains("rather than a structure"));
     }
 
     #[test]
@@ -254,15 +319,18 @@ mod tests {
             SourceLanguage::Rust,
             "midpoint.rs",
             "pub fn midpoint() {}\n\n",
+            None,
         );
         assert_eq!(
             prompt,
             "Translate this Rust function from `midpoint.rs` into a Lean 4 model with invariants.\n\n```rust\npub fn midpoint() {}\n```\n"
         );
         assert!(
-            translation_prompt(SourceLanguage::Python, "p.py", "def f(): pass")
+            translation_prompt(SourceLanguage::Python, "p.py", "def f(): pass", None)
                 .contains("```python\n")
         );
+        let one = translation_prompt(SourceLanguage::TypeScript, "tax.ts", "x", Some("tax"));
+        assert!(one.starts_with("Translate the TypeScript function `tax` from `tax.ts`"));
     }
 
     #[test]
@@ -288,19 +356,27 @@ mod tests {
         };
         assert!(rejection_feedback(&crash, "").contains("segfault"));
 
-        let mismatch = |model| Mismatch {
-            call: "midpoint(1, 0)".to_string(),
-            code: "0".to_string(),
-            model,
+        let differs = |model| {
+            SpecProblem::Differs(Differences {
+                examples: vec![Mismatch {
+                    call: "midpoint(1, 0)".to_string(),
+                    code: "0".to_string(),
+                    model,
+                }],
+                count: 12,
+                inputs: 100,
+                ..Differences::default()
+            })
         };
-        let wrong = SpecProblem::Differs(vec![mismatch(Ok("2147483648".to_string()))]);
+        let wrong = differs(Ok("2147483648".to_string()));
         let feedback = rejection_feedback(&wrong, "");
         assert!(
             feedback.contains("- midpoint(1, 0) returns 0, but the model returns 2147483648\n")
         );
+        assert!(feedback.contains("on 12 of 100 they do not"));
         assert!(feedback.contains("the model must have the same bug"));
         assert!(!feedback.contains("computable"));
-        let stuck = SpecProblem::Differs(vec![mismatch(Err("it is `noncomputable`".to_string()))]);
+        let stuck = differs(Err("it is `noncomputable`".to_string()));
         assert!(rejection_feedback(&stuck, "").contains("must also be computable"));
     }
 }

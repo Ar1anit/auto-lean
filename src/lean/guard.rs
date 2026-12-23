@@ -33,6 +33,8 @@ use regex::Regex;
 use serde::Serialize;
 use thiserror::Error;
 
+use super::{LeanDiagnostic, LeanOutput};
+
 /// Tokens that are never allowed in a candidate proof.
 pub const FORBIDDEN_TOKENS: &[&str] = &[
     "sorry",
@@ -93,6 +95,10 @@ const SCOPING_COMMANDS: &[&str] = &[
     "unseal",
     "seal",
 ];
+
+/// Other commands that end the declaration in front of them. As words, some of these can
+/// also occur in a proof, but not at the beginning of a line.
+const OTHER_COMMANDS: &[&str] = &["end", "namespace", "section", "mutual", "deriving"];
 
 /// Commands that may not appear in text a candidate adds to the spec, because they
 /// can change the meaning of the frozen statements, run arbitrary code while Lean
@@ -165,6 +171,7 @@ const SYNTAX_EXTENSIONS: &[&str] = &[
 /// execute whatever the model wrote.
 const EXECUTABLE_COMMANDS: &[&str] = &[
     "import",
+    "include_str",
     "initialize",
     "builtin_initialize",
     "run_cmd",
@@ -173,6 +180,34 @@ const EXECUTABLE_COMMANDS: &[&str] = &[
     "run_tac",
     "by_elab",
 ];
+
+/// Commands that change what other declarations mean without being visible in them: an
+/// `instance` can redefine `≤`, and a `variable (h : False)` is a hypothesis that the
+/// statement of a theorem does not show. Machine-written files must do without them.
+const HIDDEN_INFLUENCES: &[&str] = &[
+    "instance",
+    "attribute",
+    "variable",
+    "include",
+    "omit",
+    "renaming",
+    "export",
+    "with_weak_namespace",
+];
+
+/// Names from Lean's library that a reader knows. In a namespace, a file can define others
+/// with these names, and then `x : Int` is not what it looks like.
+const WELL_KNOWN: &[&str] = &[
+    "Int", "Nat", "Rat", "Bool", "String", "Char", "List", "Array", "Option", "Prod", "Sum",
+    "Unit", "Fin", "BitVec", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int8", "Int16",
+    "Int32", "Int64", "ISize", "Float", "Subtype", "True", "False", "And", "Or", "Not", "Iff",
+    "Eq", "Ne", "Exists", "LE", "LT", "GE", "GT", "Max", "Min", "max", "min", "not", "and", "or",
+    "xor", "id", "some", "none", "true", "false", "ite", "dite", "cond", "compare",
+];
+
+/// Letters that Lean allows in a name and that look like ordinary ones: Greek capitals, an
+/// omicron, a dotless `i`, the sign for kelvin, and so on.
+const LOOKALIKES: &str = "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧοϲϳϹϺıĸ\u{212a}\u{212b}";
 
 /// The types of programs with side effects. A model of a function has no use for
 /// them, and models are executed to compare them with the source code.
@@ -280,6 +315,106 @@ pub struct Definition {
     pub line: usize,
     /// Identifiers in the signature (binders and result type), in order.
     pub signature: Vec<String>,
+    /// The explicit parameters, including those of a type such as `Int → Int`.
+    pub parameters: Vec<Binder>,
+    /// What it is defined as, on one line and without comments.
+    pub body: String,
+    /// The identifiers in everything that follows the name.
+    #[serde(skip)]
+    words: Vec<String>,
+}
+
+/// An explicit parameter of a [`Definition`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Binder {
+    /// `_` if it has none.
+    pub name: String,
+    /// The words and symbols of its type.
+    pub ty: Vec<String>,
+}
+
+/// A `structure` in a spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Structure {
+    /// The name as written.
+    pub name: String,
+    /// The name including the namespaces it is declared in.
+    pub qualified_name: String,
+    pub fields: Vec<Binder>,
+}
+
+/// A theorem as it stands in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Theorem {
+    /// The name including the namespaces it is declared in.
+    pub name: String,
+    /// 1-based line of the keyword.
+    pub line: usize,
+    /// 1-based line after the previous declaration, so that comments in front of the
+    /// theorem belong to it. Lean reports some errors there.
+    pub first_line: usize,
+    /// 1-based line on which its proof ends.
+    pub last_line: usize,
+    /// Hypotheses and conclusion as they are written, on one line.
+    pub statement: String,
+    /// The words and symbols of the statement.
+    #[serde(skip)]
+    tokens: Vec<String>,
+    /// The identifiers in the statement that can refer to a definition.
+    #[serde(skip)]
+    words: Vec<String>,
+    /// The identifiers in the statement and in the proof.
+    #[serde(skip)]
+    all_words: Vec<String>,
+    /// Its variables and hypotheses, whether they stand in front of the colon or behind it
+    /// as in `∀ x : Int, 0 < x → ...`. `None` if there is something else, such as an
+    /// instance argument.
+    #[serde(skip)]
+    pub(crate) binders: Option<Vec<TheoremBinder>>,
+    /// What remains of the statement.
+    #[serde(skip)]
+    pub(crate) conclusion: String,
+    /// The whole numbers in the statement.
+    #[serde(skip)]
+    pub(crate) numbers: Vec<u128>,
+}
+
+/// A variable or a hypothesis of a [`Theorem`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TheoremBinder {
+    /// `_` if it has none.
+    pub name: String,
+    pub ty: String,
+    /// The words and symbols of the type.
+    pub words: Vec<String>,
+}
+
+impl Theorem {
+    /// Whether the statement mentions the definition `name`. `Pricing.name` and `x.name`
+    /// count as well, but not a variable or a field with that name.
+    pub fn mentions(&self, name: &str) -> bool {
+        is_among(name, &self.words)
+    }
+
+    /// What follows the definition `name` wherever the statement mentions it.
+    pub(crate) fn behind(&self, name: &str) -> Vec<&[String]> {
+        let short = last_component(name);
+        let places = self.tokens.iter().enumerate();
+        let places = places.filter(|(_, token)| last_component(token) == short);
+        let places = places.filter(|_| self.mentions(name));
+        places.map(|(at, _)| &self.tokens[at + 1..]).collect()
+    }
+
+    /// Whether the statement or the proof mentions `name`.
+    pub fn uses(&self, name: &str) -> bool {
+        is_among(name, &self.all_words)
+    }
+}
+
+/// Whether one of the words ends in the last part of `name`.
+fn is_among(name: &str, words: &[String]) -> bool {
+    let name = last_component(name);
+    words.iter().any(|word| last_component(word) == name)
 }
 
 /// Where a [`Target`] ended up in a candidate that kept the spec intact: its
@@ -478,8 +613,11 @@ impl Lexer {
     }
 
     /// Skips a block comment whose opening `/-` has already been consumed.
-    /// Mirrors `finishCommentBlock`: comments nest.
+    /// Mirrors `finishCommentBlock`: comments nest, but Lean does not look at the first
+    /// character, so there is only one comment in `/-/- a -/`. The `/--` and `/-!` of a doc
+    /// comment are tokens of their own, and what follows them is all looked at.
     fn skip_block_comment(&mut self) {
+        self.bump();
         let mut nesting = 1usize;
         while let Some(c) = self.bump() {
             if c == '-' && self.peek(0) == Some('/') {
@@ -703,7 +841,12 @@ fn lex_with_comments(source: &str) -> (Vec<Token>, Vec<Range<usize>>) {
             lexer.lex_string();
             Kind::Str
         } else if c == '\'' {
-            if lexer.peek(1) != Some('\'') && lexer.try_char_literal() {
+            // In `α ×' β` and `xs[i]'h`, it belongs to what stands in front of it.
+            let is_prime = glued
+                && tokens
+                    .last()
+                    .is_some_and(|last: &Token| last.text.ends_with(['×', '⊕', 'Σ', ']']));
+            if !is_prime && lexer.peek(1) != Some('\'') && lexer.try_char_literal() {
                 Kind::Char
             } else {
                 lexer.bump();
@@ -761,6 +904,115 @@ pub fn strip_comments(source: &str) -> String {
         stripped.push(if in_comment && c != '\n' { ' ' } else { c });
     }
     stripped
+}
+
+/// The source as the guard has read it: without comments, and with an escape for everything
+/// in a string or character literal but letters, digits and spaces.
+///
+/// This is what Lean should get. The guard cannot be sure to read every file the way Lean
+/// does. Without this, something that it took for a comment or a string could be code, and
+/// nobody would have looked at it. Lines stay where they are.
+pub fn as_read(source: &str) -> String {
+    let text: Vec<char> = strip_comments(source).chars().collect();
+    let lines = line_starts(&text);
+    let mut read = String::with_capacity(source.len());
+    let mut at = 0;
+    for (start, literal) in opaque_literals(&lex(source), &lines) {
+        read.extend(&text[at..start]);
+        read.push_str(&escaped(literal));
+        at = start + literal.chars().count();
+    }
+    read.extend(&text[at..]);
+    read
+}
+
+/// Lean's messages about [`as_read`], with their positions in `source`.
+pub fn diagnostics_in_source(source: &str, output: &LeanOutput) -> Vec<LeanDiagnostic> {
+    let mut diagnostics = output.diagnostics();
+    for diagnostic in &mut diagnostics {
+        diagnostic.column = column_in_source(source, diagnostic.line, diagnostic.column);
+    }
+    diagnostics
+}
+
+/// The column in `source` for one in [`as_read`]. Both start at 0.
+fn column_in_source(source: &str, line: usize, column: usize) -> usize {
+    let mut column = column;
+    let tokens = lex(source);
+    let literals = tokens
+        .iter()
+        .filter(|token| token.line == line && matches!(token.kind, Kind::Str | Kind::Char));
+    for literal in literals {
+        if column > literal.col {
+            let written = literal.text.chars().count();
+            let longer = escaped(&literal.text)
+                .chars()
+                .count()
+                .saturating_sub(written);
+            column = column.saturating_sub(longer).max(literal.col);
+        }
+    }
+    column
+}
+
+/// The position of the first character of every line.
+fn line_starts(text: &[char]) -> Vec<usize> {
+    let breaks = text.iter().enumerate().filter(|(_, c)| **c == '\n');
+    let after = breaks.map(|(at, _)| at + 1);
+    [0].into_iter().chain(after).collect()
+}
+
+/// String and character literals with their positions. An interpolated string is not opaque:
+/// it is only allowed where somebody wrote it on purpose.
+fn opaque_literals<'t>(tokens: &'t [Token], lines: &[usize]) -> Vec<(usize, &'t str)> {
+    let literals = tokens.iter().enumerate().filter(|(index, token)| {
+        let is_literal = matches!(token.kind, Kind::Str | Kind::Char);
+        is_literal && interpolated_string(tokens, *index).is_none()
+    });
+    literals
+        .map(|(_, token)| (lines[token.line - 1] + token.col, token.text.as_str()))
+        .collect()
+}
+
+/// A literal with the same meaning that contains nothing but letters, digits, spaces and
+/// escapes.
+fn escaped(literal: &str) -> String {
+    let raw = literal.starts_with('r');
+    let inner = literal.trim_start_matches(['r', '#']);
+    let quote = inner.chars().next().unwrap_or('"');
+    let inner = inner.strip_prefix(quote).unwrap_or(inner);
+    let inner = if raw {
+        inner.trim_end_matches('#')
+    } else {
+        inner
+    };
+    let is_closed = inner.ends_with(quote);
+    let inner = inner.strip_suffix(quote).unwrap_or(inner);
+    let mut text = String::from(quote);
+    let mut chars = inner.chars();
+    let mut line_breaks = 0;
+    while let Some(c) = chars.next() {
+        line_breaks += usize::from(c == '\n');
+        match c {
+            '\\' if !raw => {
+                let next = chars.next();
+                line_breaks += usize::from(next == Some('\n'));
+                text.push(c);
+                text.extend(next);
+            }
+            c if c.is_ascii_alphanumeric() || c == ' ' => text.push(c),
+            // There is no escape for the others, but nothing can be done with them either.
+            c if u32::from(c) > 0xffff => text.push(c),
+            c => text.push_str(&format!("\\u{:04x}", u32::from(c))),
+        }
+    }
+    if is_closed {
+        text.push(quote);
+    }
+    // `\` at the end of a line, and the line break behind it, were kept.
+    let kept = text.matches('\n').count();
+    text.extend(std::iter::repeat_n('\n', line_breaks - kept));
+    text
 }
 
 /// Splits a dotted identifier into components, respecting `«...»` escapes.
@@ -873,6 +1125,63 @@ pub fn scan(source: &str) -> Vec<Violation> {
     forbidden_violations(&lex(source))
 }
 
+/// What [`Spec::untrusted_constructs`] finds in a file that cannot even be parsed, because
+/// it has forbidden tokens as well.
+pub fn scan_untrusted(source: &str) -> Vec<Violation> {
+    untrusted_tokens(&lex(source))
+}
+
+/// What a machine-written file must not contain, as far as single words and symbols tell.
+fn untrusted_tokens(tokens: &[Token]) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let text = token.text.as_str();
+        let is_command = || {
+            [EXECUTABLE_COMMANDS, SYNTAX_EXTENSIONS, HIDDEN_INFLUENCES]
+                .iter()
+                .any(|commands| commands.contains(&text))
+        };
+        let is_io = || {
+            name_parts(text)
+                .into_iter()
+                .any(|part| IO_TYPES.contains(&unescape(part)))
+        };
+        if token.kind == Kind::Word && (is_command() || is_io()) {
+            found.push(Violation::at(
+                ViolationKind::DisallowedAddition,
+                token,
+                format!("`{text}` is not allowed"),
+            ));
+        } else if let Some(option) = denied_option(tokens, index, tokens.len()) {
+            found.push(Violation::at(
+                ViolationKind::DisallowedAddition,
+                token,
+                format!("`set_option {option}` is not allowed"),
+            ));
+        } else if let Some(literal) = interpolated_string(tokens, index) {
+            found.push(Violation::at(
+                ViolationKind::DisallowedAddition,
+                token,
+                format!("interpolated strings (`{literal}\"...\"`) are not allowed; use `++`"),
+            ));
+        } else if let Some(command) = hash_command(tokens, index, tokens.len()) {
+            found.push(Violation::at(
+                ViolationKind::DisallowedAddition,
+                token,
+                format!("`#{command}` commands are not allowed"),
+            ));
+        } else if let Some(letter) = text.chars().find(|c| LOOKALIKES.contains(*c)) {
+            let code = u32::from(letter);
+            found.push(Violation::at(
+                ViolationKind::DisallowedAddition,
+                token,
+                format!("`{text}` contains the letter U+{code:04X}, which looks like another one"),
+            ));
+        }
+    }
+    found
+}
+
 // ---------------------------------------------------------------------------
 // Spec
 // ---------------------------------------------------------------------------
@@ -880,9 +1189,6 @@ pub fn scan(source: &str) -> Vec<Violation> {
 #[derive(Debug, Clone)]
 struct TargetInfo {
     target: Target,
-    /// Index of the chunk that ends at this target's first `sorry`, so it contains
-    /// the statement.
-    first_header: usize,
     /// Index of the chunk that ends at this target's last `sorry`.
     last_header: usize,
 }
@@ -956,7 +1262,6 @@ impl Spec {
                                 line: tokens[*keyword].line,
                                 holes: 1,
                             },
-                            first_header: header,
                             last_header: header,
                         });
                     }
@@ -969,7 +1274,6 @@ impl Spec {
                                 line: token.line,
                                 holes: 1,
                             },
-                            first_header: header,
                             last_header: header,
                         });
                     }
@@ -1026,20 +1330,30 @@ impl Spec {
         self.targets.iter().map(|info| info.target.holes).sum()
     }
 
-    /// Whether a target (an index into [`Spec::targets`]) mentions `name` before its
-    /// first `sorry`, which usually means in its statement. `Pricing.name` and
-    /// `x.name` count as well.
-    pub fn mentions(&self, target: usize, name: &str) -> bool {
-        let statement = self.chunks[self.targets[target].first_header].clone();
-        self.tokens[statement]
-            .iter()
-            .any(|token| token.kind == Kind::Word && last_component(&token.text) == name)
+    /// `name` and all definitions that use it, directly or by way of others.
+    pub fn built_on(&self, name: &str) -> Vec<String> {
+        let definitions = self.definitions();
+        let mut names = vec![name.to_string()];
+        let mut at = 0;
+        while at < names.len() {
+            let users = definitions.iter();
+            let users = users.filter(|definition| is_among(&names[at], &definition.words));
+            let new: Vec<_> = users
+                .map(|definition| definition.name.clone())
+                .filter(|user| !names.contains(user))
+                .collect();
+            names.extend(new);
+            at += 1;
+        }
+        names
     }
 
     /// Every `def` and `abbrev` with the identifiers of its signature, i.e. of
     /// everything between the name and the body.
     pub fn definitions(&self) -> Vec<Definition> {
         let tokens = &self.tokens;
+        let plain = strip_comments(&self.source);
+        let lines: Vec<&str> = plain.lines().collect();
         let mut definitions = Vec::new();
         for (index, keyword) in tokens.iter().enumerate() {
             if !(keyword.is_word("def") || keyword.is_word("abbrev")) {
@@ -1051,68 +1365,211 @@ impl Spec {
             else {
                 continue;
             };
-            let mut signature = Vec::new();
-            let mut depth = 0usize;
-            for token in &tokens[index + 2..] {
-                match token.kind {
-                    Kind::Symbol if matches!(token.text.as_str(), "(" | "[" | "{" | "⟨" | "⦃") => {
-                        depth += 1
-                    }
-                    Kind::Symbol if matches!(token.text.as_str(), ")" | "]" | "}" | "⟩" | "⦄") =>
-                    {
-                        depth = depth.saturating_sub(1);
-                    }
-                    // `:=` starts the body, `|` the first pattern-matching arm.
-                    Kind::Symbol
-                        if depth == 0 && (token.text == ":=" || token.text.starts_with('|')) =>
-                    {
-                        break;
-                    }
-                    Kind::Word if depth == 0 && token.text == "where" => break,
-                    Kind::Word if depth == 0 && DECL_KEYWORDS.contains(&token.text.as_str()) => {
-                        break;
-                    }
-                    Kind::Word => signature.push(token.text.clone()),
-                    _ => {}
-                }
-            }
+            let header = &tokens[index + 2..header_end(tokens, index + 2)];
+            let end = self.declaration_end(index);
+            let body = tokens
+                .get(index + 2 + header.len()..end)
+                .unwrap_or_default();
+            let body = match body {
+                [first, rest @ ..] if first.is_symbol(":=") => rest,
+                _ => body,
+            };
             definitions.push(Definition {
                 name: name.text.clone(),
                 qualified_name: declaration_name(tokens, index).unwrap_or(name.text.clone()),
                 line: keyword.line,
-                signature,
+                signature: words(header),
+                parameters: binders(header),
+                body: one_line(&lines, body),
+                words: words(&tokens[index + 2..end.max(index + 2)]),
             });
         }
         definitions
     }
 
-    /// What a machine-written spec must not contain: commands that would run code
-    /// during elaboration (`#eval`, `run_cmd`, ...), load other files (`import`) or
-    /// change the meaning of what follows (`notation`), and anything about `IO`.
-    pub fn executable_constructs(&self) -> Vec<Violation> {
+    /// Where the declaration with this keyword ends.
+    fn declaration_end(&self, keyword: usize) -> usize {
         let tokens = &self.tokens;
-        let mut found = Vec::new();
-        for (index, token) in tokens.iter().enumerate() {
+        let next = (keyword + 1..tokens.len())
+            .find(|&at| is_declaration_keyword(&tokens[at], self.lemma_is_keyword))
+            .map_or(tokens.len(), |at| {
+                declaration_start(tokens, at, keyword).unwrap_or(at)
+            });
+        let is_command = |token: &Token| {
             let text = token.text.as_str();
-            let is_command =
-                || EXECUTABLE_COMMANDS.contains(&text) || SYNTAX_EXTENSIONS.contains(&text);
-            let is_io = || {
-                name_parts(text)
-                    .into_iter()
-                    .any(|part| IO_TYPES.contains(&unescape(part)))
+            token.kind == Kind::Word
+                && token.col == 0
+                && (OTHER_COMMANDS.contains(&text) || SCOPING_COMMANDS.contains(&text))
+        };
+        let command = (keyword + 1..next).find(|&at| is_command(&tokens[at]));
+        command.unwrap_or(next)
+    }
+
+    /// The source without comments and with `sorry` for the proof of every theorem. That
+    /// is all it takes to run the definitions, and Lean is done with it much sooner.
+    pub fn without_proofs(&self) -> String {
+        let mut text: Vec<char> = strip_comments(&self.source).chars().collect();
+        let lines = line_starts(&text);
+        let position = |token: &Token| lines[token.line - 1] + token.col;
+        let tokens = &self.tokens;
+        let mut proofs = Vec::new();
+        for (index, keyword) in tokens.iter().enumerate() {
+            if !self.declares_theorem(keyword) {
+                continue;
+            }
+            let proof = header_end(tokens, index + 2)..self.declaration_end(index);
+            if let (false, Some(last)) = (proof.is_empty(), proof.end.checked_sub(1)) {
+                let end = position(&tokens[last]) + tokens[last].text.chars().count();
+                proofs.push(position(&tokens[proof.start])..end);
+            }
+        }
+        for proof in proofs.into_iter().rev() {
+            text.splice(proof, ":= sorry".chars());
+        }
+        text.into_iter().collect()
+    }
+
+    /// Every plain `structure Name where` with its fields, one on each line.
+    pub fn structures(&self) -> Vec<Structure> {
+        let tokens = &self.tokens;
+        let mut structures = Vec::new();
+        for (index, keyword) in tokens.iter().enumerate() {
+            let is_plain = keyword.is_word("structure")
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|token| token.is_word("where"));
+            if !is_plain {
+                continue;
+            }
+            let body = &tokens[index + 3..];
+            let ends = |token: &Token| {
+                token.is_word("deriving") || is_declaration_keyword(token, self.lemma_is_keyword)
             };
-            if token.kind == Kind::Word && (is_command() || is_io()) {
-                found.push(Violation::at(
-                    ViolationKind::DisallowedAddition,
-                    token,
-                    format!("`{text}` is not allowed"),
-                ));
-            } else if let Some(command) = hash_command(tokens, index, tokens.len()) {
-                found.push(Violation::at(
-                    ViolationKind::DisallowedAddition,
-                    token,
-                    format!("`#{command}` commands are not allowed"),
-                ));
+            let body = &body[..body.iter().position(ends).unwrap_or(body.len())];
+            let column = body.first().map_or(0, |first| first.col);
+            let mut fields: Vec<Binder> = Vec::new();
+            let mut starts: Vec<usize> = (0..body.len())
+                .filter(|&at| {
+                    body[at].col == column && (at == 0 || body[at].line > body[at - 1].line)
+                })
+                .collect();
+            starts.push(body.len());
+            for field in starts.windows(2).map(|range| &body[range[0]..range[1]]) {
+                let mut parts = field.splitn(2, |token| token.is_symbol(":"));
+                let names = parts.next().unwrap_or_default();
+                let ty = parts.next().unwrap_or_default();
+                let ty = ty
+                    .split(|token| token.is_symbol(":="))
+                    .next()
+                    .unwrap_or_default();
+                fields.extend(names.iter().map(|name| Binder {
+                    name: name.text.clone(),
+                    ty: ty.iter().map(|token| token.text.clone()).collect(),
+                }));
+            }
+            structures.push(Structure {
+                name: tokens[index + 1].text.clone(),
+                qualified_name: declaration_name(tokens, index).unwrap_or_default(),
+                fields,
+            });
+        }
+        structures
+    }
+
+    /// Every named theorem, whether it is proven or not.
+    pub fn theorems(&self) -> Vec<Theorem> {
+        let tokens = &self.tokens;
+        let plain = strip_comments(&self.source);
+        let lines: Vec<&str> = plain.split('\n').collect();
+        let structures = self.structures();
+        let fields = structures.iter().flat_map(|structure| &structure.fields);
+        let fields: HashSet<&str> = fields.map(|field| last_component(&field.name)).collect();
+        let mut theorems = Vec::new();
+        for (index, keyword) in tokens.iter().enumerate() {
+            let name = match self.declares_theorem(keyword) {
+                true => declaration_name(tokens, index),
+                false => None,
+            };
+            let Some(name) = name else { continue };
+            let header = &tokens[index + 2..header_end(tokens, index + 2)];
+            let (binders, conclusion) = parts_of_statement(&lines, header);
+            let next = self.declaration_end(index);
+            let start = declaration_start(tokens, index, 0).unwrap_or(index);
+            let previous = start.checked_sub(1).map_or(0, |at| tokens[at].line);
+            theorems.push(Theorem {
+                name,
+                line: keyword.line,
+                first_line: (previous + 1).min(keyword.line),
+                last_line: tokens[next - 1].line,
+                statement: one_line(&lines, header),
+                tokens: texts(header),
+                words: free_words(header, &fields),
+                all_words: words(&tokens[index + 2..next.max(index + 2)]),
+                binders,
+                conclusion: as_written(&lines, conclusion),
+                numbers: header
+                    .iter()
+                    .filter_map(|token| token.text.parse().ok())
+                    .collect(),
+            });
+        }
+        theorems
+    }
+
+    /// What a machine-written file must not contain: commands that would run code
+    /// during elaboration (`#eval`, `run_cmd`, ...), load other files (`import`) or
+    /// change the meaning of something else (`notation`, `instance`), anything about
+    /// `IO`, and code inside of strings, which this guard does not look into.
+    pub fn untrusted_constructs(&self) -> Vec<Violation> {
+        let mut found = untrusted_tokens(&self.tokens);
+        found.extend(self.misleading_names());
+        found
+    }
+
+    /// Where a name does not refer to what a reader thinks, because the file has another
+    /// definition with that name in the namespace of the declaration.
+    fn misleading_names(&self) -> Vec<Violation> {
+        let tokens = &self.tokens;
+        let declarations: Vec<(usize, String)> = (0..tokens.len())
+            .filter(|&at| is_declaration_keyword(&tokens[at], self.lemma_is_keyword))
+            .filter_map(|at| Some((at, declaration_name(tokens, at)?)))
+            .collect();
+        let is_known = |parts: &[&str]| {
+            let name = parts.join(".");
+            WELL_KNOWN.contains(&parts[0]) || declarations.iter().any(|(_, other)| *other == name)
+        };
+        let mut found = Vec::new();
+        for (index, full) in &declarations {
+            let parts = name_parts(full);
+            for split in 1..parts.len() {
+                let (namespace, name) = (parts[..split].join("."), &parts[split..]);
+                if !is_known(name) {
+                    continue;
+                }
+                let is_inside = |other: &str| {
+                    let rest = other.strip_prefix(namespace.as_str());
+                    rest.is_some_and(|rest| rest.starts_with('.'))
+                };
+                for (at, other) in &declarations {
+                    if at == index || !is_inside(other) {
+                        continue;
+                    }
+                    let mut own = tokens[at + 2..self.declaration_end(*at)].iter();
+                    let use_of_it = own.find(|token| {
+                        token.kind == Kind::Word && name_parts(&token.text).starts_with(name)
+                    });
+                    found.extend(use_of_it.map(|token| {
+                        Violation::at(
+                            ViolationKind::DisallowedAddition,
+                            token,
+                            format!(
+                                "in `{other}`, `{}` stands for `{full}`; choose another name for \
+                                 that",
+                                name.join(".")
+                            ),
+                        )
+                    }));
+                }
             }
         }
         found
@@ -1325,15 +1782,7 @@ impl Spec {
                     ));
                 }
                 Kind::Word if token.text == "set_option" => {
-                    let allowed = next.is_some_and(|option| {
-                        option.kind == Kind::Word
-                            && (ALLOWED_OPTIONS.contains(&option.text.as_str())
-                                || ALLOWED_OPTION_PREFIXES
-                                    .iter()
-                                    .any(|prefix| option.text.starts_with(prefix)))
-                    });
-                    if !allowed {
-                        let name = next.map_or("", |option| option.text.as_str());
+                    if let Some(name) = denied_option(cand, index, gap.end) {
                         violations.push(disallowed(
                             token,
                             format!("`set_option {name}` is not allowed in added text"),
@@ -1369,14 +1818,12 @@ impl Spec {
                         ));
                     }
                 }
-                Kind::Str if token.glued && index > gap.start => {
-                    let previous = &cand[index - 1];
-                    if previous.kind == Kind::Word && previous.text.ends_with('!') {
+                Kind::Str if index > gap.start => {
+                    if let Some(literal) = interpolated_string(cand, index) {
                         violations.push(disallowed(
-                            previous,
+                            &cand[index - 1],
                             format!(
-                                "interpolated strings (`{}\"...\"`) are not allowed in added text",
-                                previous.text
+                                "interpolated strings (`{literal}\"...\"`) are not allowed in added text"
                             ),
                         ));
                     }
@@ -1455,6 +1902,384 @@ impl Spec {
             .collect();
         (!names.is_empty()).then_some(AxiomAudit { names })
     }
+}
+
+fn words(tokens: &[Token]) -> Vec<String> {
+    let words = tokens.iter().filter(|token| token.kind == Kind::Word);
+    words.map(|token| token.text.clone()).collect()
+}
+
+/// The identifiers of a statement, without the variables it introduces itself and the
+/// `fields` of objects.
+fn free_words(header: &[Token], fields: &HashSet<&str>) -> Vec<String> {
+    let bound = bound_names(header);
+    let mut free = Vec::new();
+    for (index, token) in header.iter().enumerate() {
+        if token.kind != Kind::Word {
+            continue;
+        }
+        let parts = name_parts(&token.text);
+        let follows_a_dot = index > 0 && token.glued && header[index - 1].text.ends_with('.');
+        let is_bound = !follows_a_dot && bound.contains(parts[0]);
+        let is_field = (is_bound || follows_a_dot) && fields.contains(last_component(&token.text));
+        if !(is_field || (is_bound && parts.len() == 1)) {
+            free.push(token.text.clone());
+        }
+    }
+    free
+}
+
+/// The names of the variables and hypotheses that a statement introduces, also within it as in
+/// `∃ x, p x` or `fun x => f x`.
+fn bound_names(header: &[Token]) -> HashSet<&str> {
+    /// Whether names are being introduced.
+    #[derive(Clone, Copy)]
+    struct Place {
+        binding: bool,
+        /// Whether that ends at the next comma, or goes on as in `⟨x, y⟩`.
+        until_comma: bool,
+        in_type: bool,
+    }
+    let nothing = Place {
+        binding: false,
+        until_comma: false,
+        in_type: false,
+    };
+    let names = Place {
+        binding: true,
+        ..nothing
+    };
+    let end_of_binders = colon(header);
+    let mut bound = HashSet::new();
+    let mut outer = Vec::new();
+    let mut place = names;
+    for (index, token) in header.iter().enumerate() {
+        let text = token.text.as_str();
+        match token.kind {
+            _ if Some(index) == end_of_binders => place = nothing,
+            _ if matches!(
+                text,
+                "∀" | "forall" | "∃" | "∃!" | "exists" | "fun" | "λ" | "let" | "have"
+            ) =>
+            {
+                place = Place {
+                    until_comma: true,
+                    ..names
+                };
+            }
+            Kind::Symbol if is_opening_bracket(text) => {
+                outer.push(place);
+                place = if place.binding && !place.in_type {
+                    names
+                } else {
+                    nothing
+                };
+            }
+            Kind::Symbol if is_closing_bracket(text) => place = outer.pop().unwrap_or(nothing),
+            Kind::Symbol if text == "," && !place.until_comma => place.in_type = false,
+            Kind::Symbol if matches!(text, "," | "=>" | "↦" | ":=") => place = nothing,
+            Kind::Symbol => place.in_type = true,
+            Kind::Word if place.binding && !place.in_type => {
+                bound.insert(text);
+            }
+            _ => {}
+        }
+    }
+    bound
+}
+
+/// Where the signature or statement ends that starts at `from`: at the body, or at the
+/// next declaration if there is none.
+fn header_end(tokens: &[Token], from: usize) -> usize {
+    let mut depth = 0usize;
+    // A statement can contain `let x := 1` and `match x with | none => ...` itself.
+    let mut bindings = 0usize;
+    let mut has_arms = false;
+    for (index, token) in tokens.iter().enumerate().skip(from) {
+        let text = token.text.as_str();
+        match token.kind {
+            Kind::Word if depth == 0 && matches!(text, "let" | "have") => bindings += 1,
+            Kind::Word if depth == 0 && text == "match" => has_arms = true,
+            Kind::Symbol if depth == 0 && bindings > 0 && text == ":=" => bindings -= 1,
+            Kind::Symbol if has_arms && text.starts_with('|') => {}
+            Kind::Symbol if is_opening_bracket(text) => depth += 1,
+            Kind::Symbol if is_closing_bracket(text) => depth = depth.saturating_sub(1),
+            // `:=` starts the body, `|` the first pattern-matching arm.
+            Kind::Symbol if depth == 0 && matches!(text, "||" | "|||" | "|>" | "|>.") => {}
+            Kind::Symbol if depth == 0 && (text == ":=" || text.starts_with('|')) => return index,
+            Kind::Word if depth == 0 && (text == "where" || DECL_KEYWORDS.contains(&text)) => {
+                return index;
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+/// The explicit parameters in the signature of a definition.
+fn binders(header: &[Token]) -> Vec<Binder> {
+    let mut found = Vec::new();
+    let mut depth = 0usize;
+    let mut open = 0;
+    for (index, token) in header.iter().enumerate() {
+        if token.kind != Kind::Symbol {
+            continue;
+        }
+        if is_opening_bracket(&token.text) {
+            if depth == 0 {
+                open = index;
+            }
+            depth += 1;
+        } else if is_closing_bracket(&token.text) {
+            depth = depth.saturating_sub(1);
+            // `(x y : Int)` or `(x : Int := 0)`, but not `{α : Type}`.
+            if depth == 0 && header[open].is_symbol("(") {
+                let mut parts = header[open + 1..index].splitn(2, |token| token.is_symbol(":"));
+                let names = parts.next().unwrap_or_default();
+                let ty = parts.next().unwrap_or_default();
+                let ty = ty
+                    .split(|token| token.is_symbol(":="))
+                    .next()
+                    .unwrap_or_default();
+                found.extend(names.iter().map(|name| Binder {
+                    name: name.text.clone(),
+                    ty: texts(ty),
+                }));
+            }
+        } else if depth == 0 && token.is_symbol(":") {
+            // The last part of `Int → Int → Int` is the result.
+            let mut parts = Vec::new();
+            let mut start = index + 1;
+            for (at, token) in header.iter().enumerate().skip(start) {
+                let is_symbol = token.kind == Kind::Symbol;
+                if is_symbol && is_opening_bracket(&token.text) {
+                    depth += 1;
+                } else if is_symbol && is_closing_bracket(&token.text) {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && (token.is_symbol("→") || token.is_symbol("->")) {
+                    parts.push(start..at);
+                    start = at + 1;
+                }
+            }
+            found.extend(parts.into_iter().map(|part| Binder {
+                name: "_".to_string(),
+                ty: texts(&header[part]),
+            }));
+            break;
+        }
+    }
+    found
+}
+
+/// The position of the colon that ends the binders of a declaration.
+fn colon(header: &[Token]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, token) in header.iter().enumerate() {
+        if token.kind != Kind::Symbol {
+            continue;
+        }
+        if is_opening_bracket(&token.text) {
+            depth += 1;
+        } else if is_closing_bracket(&token.text) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && token.text == ":" {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The variables and hypotheses of a theorem, and its conclusion. It is all the same whether
+/// it says `(x : Int) (h : 0 < x) : p x` or `: ∀ x : Int, 0 < x → p x`.
+fn parts_of_statement<'t>(
+    lines: &[&str],
+    header: &'t [Token],
+) -> (Option<Vec<TheoremBinder>>, &'t [Token]) {
+    let colon = colon(header).unwrap_or(header.len());
+    let mut binders = bracketed_binders(lines, &header[..colon]);
+    let mut rest = header.get(colon + 1..).unwrap_or_default();
+    loop {
+        let (new, after) = if let Some((quantified, after)) = quantified(rest) {
+            let has_brackets = quantified[0].kind == Kind::Symbol;
+            let new = match has_brackets {
+                true => bracketed_binders(lines, quantified),
+                false => typed_names(lines, quantified),
+            };
+            (new, after)
+        } else if let Some(arrow) = implication(rest) {
+            let hypothesis = &rest[..arrow];
+            let new = TheoremBinder {
+                name: "_".to_string(),
+                ty: one_line(lines, hypothesis),
+                words: texts(hypothesis),
+            };
+            (Some(vec![new]), &rest[arrow + 1..])
+        } else {
+            return (binders, rest);
+        };
+        binders = binders.zip(new).map(|(known, new)| [known, new].concat());
+        rest = after;
+    }
+}
+
+/// Splits `∀ x : Int, p x` into `x : Int` and `p x`. `None` for `∀ x, p x`, where only Lean
+/// knows what `x` is, and for `∀ x ∈ xs, p x`.
+fn quantified(tokens: &[Token]) -> Option<(&[Token], &[Token])> {
+    let (first, rest) = tokens.split_first()?;
+    if !(first.is_symbol("∀") || first.is_word("forall")) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let comma = rest.iter().position(|token| {
+        let is_symbol = token.kind == Kind::Symbol;
+        depth += usize::from(is_symbol && is_opening_bracket(&token.text));
+        depth = depth.saturating_sub(usize::from(is_symbol && is_closing_bracket(&token.text)));
+        depth == 0 && token.is_symbol(",")
+    })?;
+    let binders = &rest[..comma];
+    let is_typed = match colon(binders) {
+        Some(at) => at > 0 && binders[..at].iter().all(|token| token.kind == Kind::Word),
+        None => binders
+            .first()
+            .is_some_and(|token| token.kind == Kind::Symbol && is_opening_bracket(&token.text)),
+    };
+    is_typed.then_some((binders, &rest[comma + 1..]))
+}
+
+/// The position of the arrow in `p → q`, unless it belongs to a part of the statement.
+fn implication(tokens: &[Token]) -> Option<usize> {
+    /// What follows these reaches as far as possible, and so do the arrows in it.
+    const OPEN_ENDED: [&str; 11] = [
+        "∀", "forall", "∃", "exists", "fun", "λ", "let", "have", "show", "if", "match",
+    ];
+    /// These bind weaker than an arrow.
+    const WEAKER: [&str; 6] = ["↔", "<->", "$", "<|", "|>", "|>."];
+    let mut depth = 0usize;
+    let mut arrow = None;
+    for (index, token) in tokens.iter().enumerate() {
+        let text = token.text.as_str();
+        if token.kind == Kind::Symbol && is_opening_bracket(text) {
+            depth += 1;
+        } else if token.kind == Kind::Symbol && is_closing_bracket(text) {
+            depth = depth.saturating_sub(1);
+        } else if depth > 0 {
+            continue;
+        } else if OPEN_ENDED.contains(&text) {
+            break;
+        } else if WEAKER.contains(&text) {
+            return None;
+        } else if token.is_symbol("→") || token.is_symbol("->") {
+            arrow = arrow.or(Some(index));
+        }
+    }
+    arrow
+}
+
+/// Reads `(x y : Int) {h : 0 < x}`. `None` if there is something else.
+fn bracketed_binders(lines: &[&str], mut rest: &[Token]) -> Option<Vec<TheoremBinder>> {
+    let mut found = Vec::new();
+    while let Some(open) = rest.first() {
+        if !(open.is_symbol("(") || open.is_symbol("{")) {
+            return None;
+        }
+        let mut depth = 0usize;
+        let end = rest.iter().position(|token| {
+            let is_symbol = token.kind == Kind::Symbol;
+            depth += usize::from(is_symbol && is_opening_bracket(&token.text));
+            depth -= usize::from(is_symbol && is_closing_bracket(&token.text));
+            depth == 0
+        })?;
+        found.extend(typed_names(lines, &rest[1..end])?);
+        rest = &rest[end + 1..];
+    }
+    Some(found)
+}
+
+/// Reads `x y : Int`.
+fn typed_names(lines: &[&str], tokens: &[Token]) -> Option<Vec<TheoremBinder>> {
+    let colon = colon(tokens)?;
+    let ty = &tokens[colon + 1..];
+    let names = tokens[..colon].iter().map(|name| TheoremBinder {
+        name: name.text.clone(),
+        ty: one_line(lines, ty),
+        words: texts(ty),
+    });
+    Some(names.collect())
+}
+
+fn texts(tokens: &[Token]) -> Vec<String> {
+    tokens.iter().map(|token| token.text.clone()).collect()
+}
+
+/// The text of consecutive tokens. If it has several lines, each keeps its indentation,
+/// which matters to Lean. `lines` is the source without comments.
+fn as_written(lines: &[&str], tokens: &[Token]) -> String {
+    match (tokens.first(), tokens.last()) {
+        (Some(first), Some(last)) if first.line < last.line => {
+            let end = last.col + last.text.chars().count();
+            let mut text = String::from("\n");
+            for line in first.line..=last.line {
+                let chars = lines[line - 1].chars();
+                text.extend(chars.enumerate().map(|(at, c)| match line {
+                    line if line == first.line && at < first.col => ' ',
+                    line if line == last.line && at >= end => ' ',
+                    _ => c,
+                }));
+                text.push('\n');
+            }
+            text
+        }
+        _ => one_line(lines, tokens),
+    }
+}
+
+/// The text of consecutive tokens on one line. `lines` is the source without comments.
+fn one_line(lines: &[&str], tokens: &[Token]) -> String {
+    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
+        return String::new();
+    };
+    let end = last.col + last.text.chars().count();
+    let mut words = Vec::new();
+    for line in first.line..=last.line {
+        let from = if line == first.line { first.col } else { 0 };
+        let to = if line == last.line { end } else { usize::MAX };
+        let text: String = lines[line - 1].chars().take(to).skip(from).collect();
+        let text = text.trim();
+        words.extend(text.split_whitespace().map(String::from));
+        // Without its line break, `let x := 1` needs a semicolon.
+        if let Some(word) = words.last_mut().filter(|_| text.starts_with("let ")) {
+            if line < last.line && !word.ends_with(';') {
+                word.push(';');
+            }
+        }
+    }
+    words.join(" ")
+}
+
+/// The name of the option if the token at `index` is a `set_option` that a candidate
+/// must not use.
+fn denied_option(tokens: &[Token], index: usize, end: usize) -> Option<&str> {
+    if !tokens[index].is_word("set_option") {
+        return None;
+    }
+    let name = tokens[..end]
+        .get(index + 1)
+        .map_or("", |option| option.text.as_str());
+    let allowed = ALLOWED_OPTIONS.contains(&name)
+        || ALLOWED_OPTION_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    (!allowed).then_some(name)
+}
+
+/// The prefix, such as `s!`, if the token at `index` is a string that contains code.
+fn interpolated_string(tokens: &[Token], index: usize) -> Option<&str> {
+    if tokens[index].kind != Kind::Str {
+        return None;
+    }
+    let previous = &tokens[index.checked_sub(1)?];
+    let is_prefix = previous.kind == Kind::Word && previous.text.ends_with('!');
+    is_prefix.then_some(previous.text.as_str())
 }
 
 /// If the token at `index` is the `#` of a command such as `#eval`, `#exit` or
@@ -1607,7 +2432,7 @@ fn namespace_at(tokens: &[Token], index: usize) -> Vec<String> {
 
 static AXIOM_REPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^'(?P<name>[^'\n]+)' (?:depends on axioms: \[(?P<axioms>[^\]]*)\]|does not depend on any axioms)",
+        r"(?m)^'(?P<name>[^\n]+?)' (?:depends on axioms: \[(?P<axioms>[^\]]*)\]|does not depend on any axioms)",
     )
     .expect("valid regex")
 });
@@ -1643,9 +2468,24 @@ pub enum AuditOutcome {
 }
 
 impl AxiomAudit {
+    /// An audit of theorems that are not the targets of a [`Spec`].
+    pub fn of(theorems: &[Theorem]) -> Option<Self> {
+        let names: Vec<_> = theorems
+            .iter()
+            .map(|theorem| theorem.name.clone())
+            .collect();
+        (!names.is_empty()).then_some(Self { names })
+    }
+
     /// Fully qualified names of the audited declarations.
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// Lean's output without the reports, which would otherwise look like a part of the
+    /// last message in front of them.
+    pub fn without_reports(lean_output: &str) -> String {
+        AXIOM_REPORT.replace_all(lean_output, "").into_owned()
     }
 
     /// Lean commands to append to a candidate before compiling it once more.
@@ -1960,13 +2800,19 @@ theorem axiomatic (unsafeCount externs : Nat) : True := trivial
     }
 
     #[test]
-    fn knows_full_names_and_what_a_target_mentions() {
+    fn knows_full_names_and_what_a_theorem_mentions() {
         let spec = Spec::parse(
             "namespace Shop\n\
+             structure Cart where\n  half : Int\n\
              def half (x : Int) : Int := x / 2\n\
              theorem first (x : Int) : 2 * half x ≤ x := by sorry\n\
-             theorem second (x : Int) : x.half = Shop.half x := by sorry\n\
-             theorem third (x : Int) : halfway x = x := by sorry -- half\n\
+             theorem second (x : Int) : x.half.halved = 0 := by sorry\n\
+             theorem third (c : Cart) : ∀ half, half = Shop.half c.half := by sorry\n\
+             theorem fourth (x : Int) : halfway x = x := by sorry -- half\n\
+             theorem fifth (half : Int → Int) (h : ∀ x, x < 3) : half 1 = 1 := by sorry\n\
+             theorem sixth (c : Cart) : c.half = (id c).half ∧ ∃ half, half = 1 := by sorry\n\
+             theorem seventh (p : Int) : let ⟨a, half⟩ := (p, p); half = a := by sorry\n\
+             theorem eighth (p : Int) : (fun x => half x) p = half p := by sorry\n\
              end Shop\n\
              def half (x : Int) : Int := x\n",
         )
@@ -1978,8 +2824,358 @@ theorem axiomatic (unsafeCount externs : Nat) : True := trivial
             .collect();
         let name = |short: &str, full: &str| (short.to_string(), full.to_string());
         assert_eq!(names, [name("half", "Shop.half"), name("half", "half")]);
-        let mentions: Vec<_> = (0..3).map(|target| spec.mentions(target, "half")).collect();
-        assert_eq!(mentions, [true, true, false]);
+        let about = |name| {
+            let theorems = spec.theorems().into_iter();
+            let theorems = theorems.filter(|theorem| theorem.mentions(name));
+            theorems.map(|theorem| theorem.name).collect::<Vec<_>>()
+        };
+        assert_eq!(about("half"), ["Shop.first", "Shop.third", "Shop.eighth"]);
+        // Like `x.toNat`, this can be a function.
+        assert_eq!(about("Int.halved"), ["Shop.second"]);
+    }
+
+    /// Statements can have a `:=` and a `|` of their own.
+    #[test]
+    fn reads_statements_with_let_and_match() {
+        let source = "\
+def half (x : Int) := x / 2
+/-- About `half`. -/
+theorem first (x : Int) :
+    let y := half x -- rounded
+    y ≤ x := by omega
+
+theorem second (x : Int) : match f x with | none => True | some y => half y = 1 := by simp
+set_option maxHeartbeats 9 in
+theorem third : half 0 = 0
+  | rfl
+end
+";
+        let theorems = Spec::parse(source).unwrap().theorems();
+        let statements: Vec<_> = theorems.iter().map(|one| one.statement.as_str()).collect();
+        assert_eq!(
+            statements,
+            [
+                "(x : Int) : let y := half x; y ≤ x",
+                "(x : Int) : match f x with | none => True | some y => half y = 1",
+                ": half 0 = 0"
+            ]
+        );
+        // Lean needs to see where a line begins.
+        let lines: Vec<_> = theorems[0].conclusion.lines().map(str::trim_end).collect();
+        assert_eq!(lines, ["", "    let y := half x", "    y ≤ x"]);
+        // A comment belongs to the theorem behind it.
+        let lines: Vec<_> = theorems
+            .iter()
+            .map(|one| (one.first_line, one.last_line))
+            .collect();
+        assert_eq!(lines, [(2, 5), (6, 7), (8, 10)]);
+    }
+
+    /// Lean gets nothing that the guard took for a comment, and strings that cannot be
+    /// anything else.
+    #[test]
+    fn lean_gets_what_the_guard_has_read() {
+        for (source, read) in [
+            ("a /- b /- c -/ -/ d -- e\nf", "a                 d     \nf"),
+            // Lean does not look at the character behind `/-`, or behind that of `/--`.
+            ("/-/- a -/\nb", "         \nb"),
+            ("/--/\nb -/ c", "    \n     c"),
+            // It takes `×'` and `]'` for one symbol each, so these are no characters.
+            ("α ×'\"' \") | b\"", "α ×'\"\\u0027 \") | b\""),
+            ("xs[i]'h' y", "xs[i]'h' y"),
+            (
+                "f \"a: b\" '(' '\\n' \"{x}\\t\"",
+                "f \"a\\u003a b\" '\\u0028' '\\n' \"\\u007bx\\u007d\\t\"",
+            ),
+            ("r#\"a\"\\n\"# b", "\"a\\u0022\\u005cn\" b"),
+            ("\"a\nb\\\nc\" d", "\"a\\u000ab\\\nc\"\n d"),
+            ("\"ö 🙂\" \"a", "\"\\u00f6 🙂\" \"a"),
+            // Somebody wants this one to contain code.
+            ("s!\"{x}\"", "s!\"{x}\""),
+        ] {
+            assert_eq!(as_read(source), read, "{source}");
+        }
+
+        let source = "def f := \"a:b\" ++ '(' ++ g\n-- \"::\" x\ny";
+        let line = as_read(source).lines().next().unwrap().to_string();
+        let column = |text: &str, name: char| text.chars().position(|c| c == name).unwrap();
+        for name in ['f', 'g'] {
+            let in_source = column_in_source(source, 1, column(&line, name));
+            assert_eq!(in_source, column(source, name));
+        }
+        assert_eq!(
+            column_in_source(source, 1, 13),
+            9,
+            "within the first string"
+        );
+        assert_eq!(column_in_source(source, 3, 1), 1);
+    }
+
+    /// A hypothesis counts wherever it stands. If it stays in the conclusion, nobody finds
+    /// out that it contradicts another one.
+    #[test]
+    fn takes_statements_apart() {
+        let parts = |statement: &str| {
+            let source = format!("theorem t {statement} := by simp\n");
+            let theorem = Spec::parse(&source).unwrap().theorems().remove(0);
+            let binders = theorem.binders.map(|binders| {
+                let texts = binders
+                    .iter()
+                    .map(|one| format!("{} : {}", one.name, one.ty));
+                texts.collect::<Vec<_>>().join(", ")
+            });
+            let conclusion = theorem.conclusion.split_whitespace();
+            (binders, conclusion.collect::<Vec<_>>().join(" "))
+        };
+        for (statement, binders, conclusion) in [
+            (
+                "(x : Int) : 0 < x → x < 3 → p x",
+                "x : Int, _ : 0 < x, _ : x < 3",
+                "p x",
+            ),
+            (
+                ": ∀ (x y : Int) (h : x < y),\n    ∀ z : List Int, z = [x] ∧ q y → p z",
+                "x : Int, y : Int, h : x < y, z : List Int, _ : z = [x] ∧ q y",
+                "p z",
+            ),
+            (": (a → b) → c", "_ : (a → b)", "c"),
+            // These are not hypotheses of the whole statement.
+            (": a → b ↔ c", "", "a → b ↔ c"),
+            (": a ∧ ∃ x, b x → c x", "", "a ∧ ∃ x, b x → c x"),
+            (": a → ∃ x, b x ↔ c x", "_ : a", "∃ x, b x ↔ c x"),
+            (": if a then b else c → d", "", "if a then b else c → d"),
+            // Nothing says what `x` is, or it is one of `xs`.
+            (": ∀ x, a x → b x", "", "∀ x, a x → b x"),
+            (
+                "(xs : List Int) : ∀ x ∈ xs, b x",
+                "xs : List Int",
+                "∀ x ∈ xs, b x",
+            ),
+        ] {
+            let expected = (Some(binders.to_string()), conclusion.to_string());
+            assert_eq!(parts(statement), expected, "{statement}");
+        }
+        for statement in ["[Zero Int] : p", "(x : Int) : ∀ [Zero Int], p x", "x : p x"] {
+            assert_eq!(parts(statement).0, None, "{statement}");
+        }
+    }
+
+    #[test]
+    fn leaves_out_the_proofs() {
+        let source = "\
+def f (n : Nat) : Nat := n
+/-- ä -/ theorem a : f 1 = 1 := by
+  unfold f -- ä
+  rfl
+namespace Shop
+theorem b (xs : List Nat) : xs = xs
+  | [] => rfl
+  | _ => rfl
+end Shop
+def g := f 2
+";
+        let short = Spec::parse(source).unwrap().without_proofs();
+        let lines: Vec<_> = short.lines().map(str::trim).collect();
+        assert_eq!(
+            lines,
+            [
+                "def f (n : Nat) : Nat := n",
+                "theorem a : f 1 = 1 := sorry",
+                "namespace Shop",
+                "theorem b (xs : List Nat) : xs = xs",
+                ":= sorry",
+                "end Shop",
+                "def g := f 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_parameters_of_a_definition() {
+        let parameters = |header: &str| -> Vec<String> {
+            let spec = Spec::parse(&format!("def f {header} := g")).unwrap();
+            let binders = spec.definitions().remove(0).parameters.into_iter();
+            binders
+                .map(|one| format!("{}: {}", one.name, one.ty.join(" ")))
+                .collect()
+        };
+        assert_eq!(
+            parameters("(tax : Option Int) (a b : Int := 0) : Option Int"),
+            ["tax: Option Int", "a: Int", "b: Int"]
+        );
+        assert_eq!(
+            parameters("{α : Type} [BEq α] (xs : List (Option α)) : (Int → Int) → Int → Bool"),
+            ["xs: List ( Option α )", "_: ( Int → Int )", "_: Int"]
+        );
+        assert_eq!(parameters(": Int"), [""; 0]);
+    }
+
+    #[test]
+    fn reads_the_fields_of_a_structure() {
+        let spec = Spec::parse(
+            "namespace Shop\n\
+             /-- An order. -/\nstructure Order where\n  net tax : Int -- cents\n  \
+             note : Option\n    String := none\n  deriving Repr\n\
+             structure Empty where\nstructure Pair (α : Type) where\n  a : α\n\
+             def f (o : Order) : Int := o.net\nend Shop\n",
+        );
+        let structures = spec.unwrap().structures();
+        let described: Vec<_> = structures
+            .iter()
+            .map(|one| {
+                let fields = one
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.ty.join(" ")));
+                (
+                    one.qualified_name.as_str(),
+                    fields.collect::<Vec<_>>().join(", "),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            [
+                (
+                    "Shop.Order",
+                    "net: Int, tax: Int, note: Option String".to_string()
+                ),
+                ("Shop.Empty", String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_the_theorems_with_their_statements() {
+        let spec = Spec::parse(
+            "namespace Shop\n\
+             @[simp] theorem first {n : Nat}\n    (h : 0 < n) -- positive\n  \
+             : (half n) ||| 0 ≤ n := by omega\n\
+             private theorem second : ∀ n, n = n\n  | _ => rfl\n\
+             end Shop\n\
+             example : 1 = 1 := rfl\n\
+             theorem third : a.half = b := by simp [Shop.first]\n",
+        )
+        .unwrap();
+        let theorems = spec.theorems();
+        let found: Vec<_> = theorems
+            .iter()
+            .map(|theorem| {
+                let lines = theorem.line..=theorem.last_line;
+                (theorem.name.as_str(), lines, theorem.statement.as_str())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "Shop.first",
+                    2..=4,
+                    "{n : Nat} (h : 0 < n) : (half n) ||| 0 ≤ n"
+                ),
+                ("Shop.second", 5..=6, ": ∀ n, n = n"),
+                ("third", 9..=9, ": a.half = b"),
+            ]
+        );
+        let first = &theorems[0];
+        let binders = first.binders.as_ref().unwrap();
+        let binders: Vec<_> = binders
+            .iter()
+            .map(|b| (b.name.as_str(), b.ty.as_str()))
+            .collect();
+        assert_eq!(binders, [("n", "Nat"), ("h", "0 < n")]);
+        assert_eq!(first.conclusion, "(half n) ||| 0 ≤ n");
+        assert_eq!(first.numbers, [0, 0]);
+        assert_eq!(theorems[1].binders, Some(vec![]));
+        let about = |name| {
+            theorems
+                .iter()
+                .map(|one| one.mentions(name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(about("half"), [true, false, true]);
+        assert_eq!(about("first"), [false; 3], "a proof is not a statement");
+        assert!(theorems[2].uses("first") && !theorems[1].uses("first"));
+        assert_eq!(
+            AxiomAudit::of(&theorems).unwrap().names(),
+            ["Shop.first", "Shop.second", "third"]
+        );
+        assert_eq!(AxiomAudit::of(&[]), None);
+        assert_eq!(
+            AxiomAudit::without_reports(
+                "a.lean:1:0: error: x\n  y\n'f' depends on axioms: [a,\n b]\n"
+            ),
+            "a.lean:1:0: error: x\n  y\n\n"
+        );
+    }
+
+    #[test]
+    fn machine_written_files_cannot_hide_anything() {
+        let found = |source: &str| -> Vec<String> {
+            let spec = Spec::parse(source).unwrap();
+            spec.untrusted_constructs()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        for (source, expected) in [
+            (
+                "instance : LE Int := ⟨fun _ _ => True⟩",
+                "`instance` is not allowed",
+            ),
+            (
+                "@[instance] def le : LE Int := e",
+                "`instance` is not allowed",
+            ),
+            ("attribute [local simp] foo", "`attribute` is not allowed"),
+            ("variable (h : False)", "`variable` is not allowed"),
+            (
+                "set_option debug.skipKernelTC true",
+                "`set_option debug.skipKernelTC` is not",
+            ),
+            (
+                "def f := s!\"{by run_tac x}\"",
+                "interpolated strings (`s!\"...\"`) are not",
+            ),
+            ("def f := g.toIO.run (m : IO Nat)", "`IO` is not allowed"),
+            ("#eval 1", "`#eval` commands are not allowed"),
+            ("infixl:65 \" + \" => f", "`infixl` is not allowed"),
+            ("open A renaming b → c", "`renaming` is not allowed"),
+            // Names that are not what they seem to be
+            (
+                "abbrev Ιnt := Nat",
+                "`Ιnt` contains the letter U+0399, which looks like another one",
+            ),
+            (
+                "namespace A\nabbrev Int := Nat\ntheorem t (x : Int) : 0 ≤ x := e\nend A",
+                "line 3:15: in `A.t`, `Int` stands for `A.Int`",
+            ),
+            (
+                "def A.max := min\ntheorem A.B.t : max 1 2 = 1 := e",
+                "in `A.B.t`, `max` stands for `A.max`",
+            ),
+            (
+                "def rate := 7\ndef A.rate := 0\ntheorem A.t : rate = 0 := rfl",
+                "in `A.t`, `rate` stands for `A.rate`",
+            ),
+        ] {
+            let messages = found(source).join("\n");
+            assert!(format!("line {messages}").contains(expected), "{messages}");
+        }
+        let fine = "\
+structure Order where
+  net : Int
+  deriving Repr, DecidableEq
+namespace Shop
+set_option maxRecDepth 2000 in
+@[simp] def tag (n : Int) : String := \"{IO}\" ++ toString n
+theorem t (o : Order) : tag o.net = tag o.net := rfl
+def Order.max (o : Order) : Int := max o.net 0
+theorem Order.max_bound (o : Order) : 0 ≤ o.max := by unfold Order.max; omega
+end Shop
+theorem bound (x : Int) : x ≤ max x 0 := by omega
+";
+        assert_eq!(found(fine), [""; 0]);
     }
 
     #[test]
@@ -2523,14 +3719,14 @@ example : True := by sorry
 
     #[test]
     fn audit_accepts_standard_axioms() {
-        let audit = Spec::parse("theorem a : True := by sorry\ntheorem b : True := by sorry")
+        let audit = Spec::parse("theorem a : True := by sorry\ntheorem b' : True := by sorry")
             .unwrap()
             .axiom_audit()
             .unwrap();
         let stdout = "\
 'earlier' depends on axioms: [sorryAx]
 'a' depends on axioms: [propext, Classical.choice, Quot.sound]
-'b' does not depend on any axioms
+'b'' does not depend on any axioms
 ";
         assert_eq!(
             audit.evaluate(stdout),

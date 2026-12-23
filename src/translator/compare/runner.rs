@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use regex::Regex;
@@ -20,6 +21,7 @@ use crate::lean::runner::TempDir;
 use crate::translator::SourceLanguage;
 
 const PYTHON_HARNESS: &str = include_str!("harness.py");
+const NODE_HARNESS: &str = include_str!("harness.cjs");
 const RUST_HARNESS: &str = include_str!("harness.rs");
 /// On Windows, a crashing program is kept for seconds until an error report has been
 /// written, unless it asks for `SEM_NOGPFAULTERRORBOX`.
@@ -40,18 +42,18 @@ fn main() {
 
 /// For an interpreter or a new program to start. Virus scanners may look at it first.
 const START_LIMIT: Duration = Duration::from_secs(10);
+/// How long the search for edges may take. It stops by itself after two seconds, unless the
+/// computer is busy or a call never ends.
+const EDGES_LIMIT: Duration = Duration::from_secs(20);
 const COMPILE_LIMIT: Duration = Duration::from_secs(60);
-/// For one call, until one has taken that long; later ones get less.
-const CALL_LIMIT: Duration = Duration::from_secs(1);
+/// For one call after one has taken too long.
 const LATER_CALL_LIMIT: Duration = Duration::from_millis(250);
-/// For all calls of a function together.
-const FUNCTION_LIMIT: Duration = Duration::from_secs(10);
-/// After losing this many processes to hanging and crashing calls, the remaining
-/// inputs of the function are left out.
-const MAX_LOST: usize = 5;
 /// For the last output of a process that has ended.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
-const MAX_LINE: usize = 8 * 1024;
+const MAX_LINE: usize = 64 * 1024;
+const UTC: &str = "UTC";
+/// Newer versions of Node.js have this.
+const ALLOW_COVERAGE: &str = "--allow-inspector";
 
 static MODULE_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\w+::)+").expect("valid regex"));
@@ -81,6 +83,36 @@ pub(super) enum Outcome {
 pub(super) struct Observed {
     pub outcome: Outcome,
     pub duration: Duration,
+    /// The same number for calls that executed the same parts of the code, if that was asked
+    /// for and can be found out.
+    pub path: Option<usize>,
+}
+
+/// How long to wait for a function.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Patience {
+    /// For one call, until one has taken that long; later ones get less.
+    call: Duration,
+    /// For all calls of a function together.
+    function: Duration,
+    /// After losing this many processes to hanging and crashing calls, the remaining
+    /// inputs of the function are left out.
+    max_lost: usize,
+}
+
+impl Patience {
+    /// Every input counts.
+    pub const HIGH: Self = Self {
+        call: Duration::from_secs(1),
+        function: Duration::from_secs(10),
+        max_lost: 5,
+    };
+    /// Many inputs that are only worth trying if they are quick.
+    pub const LOW: Self = Self {
+        call: LATER_CALL_LIMIT,
+        function: Duration::from_secs(4),
+        max_lost: 1,
+    };
 }
 
 /// The source file, ready to have its functions called.
@@ -88,7 +120,38 @@ pub(super) struct Program {
     language: SourceLanguage,
     binary: PathBuf,
     arguments: Vec<OsString>,
+    /// Whether it can be found out which parts of the code are executed.
+    has_coverage: bool,
     directory: TempDir,
+    runs: AtomicUsize,
+}
+
+/// A number, or the length of something, that is made larger or smaller step by step.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Search<'a> {
+    pub input: &'a [Value],
+    /// The number of the parameter, then the names of fields and the numbers of elements.
+    pub place: Vec<serde_json::Value>,
+    /// `int`, `decimal`, `date`, `text` or `list`
+    pub kind: &'static str,
+    pub is_down: bool,
+    /// How far it may go.
+    pub most: i64,
+    /// Whether the path through the code counts, and not the result.
+    pub by_path: bool,
+}
+
+impl Search<'_> {
+    fn json(&self) -> String {
+        serde_json::json!({
+            "place": self.place,
+            "kind": self.kind,
+            "sign": if self.is_down { -1 } else { 1 },
+            "most": self.most,
+            "path": self.by_path,
+        })
+        .to_string()
+    }
 }
 
 impl Program {
@@ -105,7 +168,39 @@ impl Program {
             language: SourceLanguage::Python,
             binary,
             arguments: vec!["-I".into(), "-B".into(), harness.into(), file.into()],
+            has_coverage: false,
             directory,
+            runs: AtomicUsize::new(0),
+        })
+    }
+
+    /// `source` has to have everything the functions need, but no imports.
+    pub async fn typescript(source: &str) -> Result<Self, String> {
+        let (binary, has_coverage) = find_node().await?;
+        let directory = TempDir::create().map_err(cannot_write)?;
+        let harness = directory.path().join("harness.cjs");
+        let file = directory.path().join("source.ts");
+        std::fs::write(&harness, NODE_HARNESS).map_err(cannot_write)?;
+        std::fs::write(&file, source).map_err(cannot_write)?;
+        let mut read = OsString::from("--allow-fs-read=");
+        read.push(directory.path());
+        let mut arguments: Vec<OsString> = vec!["--no-warnings".into(), "--permission".into()];
+        if has_coverage {
+            arguments.push(ALLOW_COVERAGE.into());
+        }
+        arguments.extend([
+            read,
+            "--max-old-space-size=512".into(),
+            harness.into(),
+            file.into(),
+        ]);
+        Ok(Self {
+            language: SourceLanguage::TypeScript,
+            binary,
+            arguments,
+            has_coverage,
+            directory,
+            runs: AtomicUsize::new(0),
         })
     }
 
@@ -146,7 +241,9 @@ impl Program {
                     language: SourceLanguage::Rust,
                     binary,
                     arguments: Vec::new(),
+                    has_coverage: false,
                     directory,
+                    runs: AtomicUsize::new(0),
                 });
             }
             error.get_or_insert(compile_error(&String::from_utf8_lossy(&output.stderr)));
@@ -164,23 +261,149 @@ impl Program {
         &self,
         function: &str,
         inputs: &[Vec<Value>],
+        patience: Patience,
     ) -> Result<Vec<Observed>, String> {
-        let cases = self.directory.path().join("cases.txt");
-        let lines: Vec<String> = inputs
+        self.call(function, inputs, patience, (None, UTC)).await
+    }
+
+    /// Like [`Self::run`], but where the clocks show something else.
+    pub async fn run_in_zone(
+        &self,
+        function: &str,
+        inputs: &[Vec<Value>],
+        zone: &str,
+    ) -> Result<Vec<Observed>, String> {
+        let setting = (None, zone);
+        self.call(function, inputs, Patience::LOW, setting).await
+    }
+
+    /// Like [`Self::run`] for many inputs, also with the paths they take through the code.
+    pub async fn run_with_paths(
+        &self,
+        function: &str,
+        inputs: &[Vec<Value>],
+    ) -> Result<Vec<Observed>, String> {
+        let mode = self.has_coverage.then_some("paths");
+        self.call(function, inputs, Patience::LOW, (mode, UTC))
+            .await
+    }
+
+    pub fn has_coverage(&self) -> bool {
+        self.has_coverage
+    }
+
+    /// The parts of the code that none of these inputs reaches. `None` if that cannot be
+    /// found out.
+    pub async fn unreached(&self, function: &str, inputs: &[Vec<Value>]) -> Option<Vec<String>> {
+        if !self.has_coverage {
+            return None;
+        }
+        let cases = self.write_cases(function, inputs).ok()?;
+        let mut process = self.start(&cases, 0, (Some("unreached"), UTC)).ok()?;
+        let mut unreached = Vec::new();
+        let read = async {
+            while let Some(line) = process.line().await {
+                let line = line.trim_end().strip_prefix("@auto-lean ")?.to_string();
+                match line.strip_prefix("unreached ") {
+                    Some(part) => unreached.push(part.to_string()),
+                    None if line == "done" => return Some(()),
+                    None => {}
+                }
+            }
+            None
+        };
+        let finished = timeout(START_LIMIT, read).await;
+        process.end().await;
+        finished.ok()??;
+        Some(unreached)
+    }
+
+    /// Where the function begins to do something else, for each of these searches: how far it
+    /// is up to the last value with which it does the same, and to the first one with which it
+    /// does not. A search can find nothing, or several such places. Only the harness for
+    /// TypeScript can do this.
+    pub async fn edges(&self, function: &str, searches: &[Search<'_>]) -> Vec<(usize, i64, i64)> {
+        let mut found = Vec::new();
+        if self.language != SourceLanguage::TypeScript {
+            return found;
+        }
+        let inputs: Vec<_> = searches
             .iter()
-            .map(|input| {
+            .map(|search| search.input.to_vec())
+            .collect();
+        let settings = searches.iter().map(Search::json);
+        let Ok(cases) = self.write_lines(function, &inputs, settings.collect()) else {
+            return found;
+        };
+        let Ok(mut process) = self.start(&cases, 0, (Some("edges"), UTC)) else {
+            return found;
+        };
+        let read = async {
+            while let Some(line) = process.line().await {
+                let line = line.trim_end().strip_prefix("@auto-lean ").unwrap_or("");
+                let numbers: Vec<i64> = line.split(' ').flat_map(str::parse).collect();
+                match (line, numbers.as_slice()) {
+                    ("done", _) => break,
+                    (_, [index, same, other]) => found.push((*index as usize, *same, *other)),
+                    _ => {}
+                }
+            }
+        };
+        // What was found before a call that never ends is still of use.
+        let _ = timeout(EDGES_LIMIT, read).await;
+        process.end().await;
+        found
+    }
+
+    /// Writes the calls to a file for the harness.
+    fn write_cases(&self, function: &str, inputs: &[Vec<Value>]) -> Result<PathBuf, String> {
+        self.write_lines(function, inputs, Vec::new())
+    }
+
+    /// The same with something else behind each call.
+    fn write_lines(
+        &self,
+        function: &str,
+        inputs: &[Vec<Value>],
+        more: Vec<String>,
+    ) -> Result<PathBuf, String> {
+        // Several functions can be called at the same time.
+        let number = self.runs.fetch_add(1, Ordering::Relaxed);
+        let cases = self.directory.path().join(format!("cases{number}.txt"));
+        let call = |input: &Vec<Value>| match self.language {
+            SourceLanguage::TypeScript => {
+                let parameters = input.iter().map(|value| format!(",{}", value.json()));
+                format!("[\"{function}\"{}]", parameters.collect::<String>())
+            }
+            _ => {
                 let arguments = input.iter().map(|value| format!(" {}", value.argument()));
                 format!("{function}{}", arguments.collect::<String>())
-            })
-            .collect();
+            }
+        };
+        let mut lines: Vec<String> = inputs.iter().map(call).collect();
+        for (line, more) in lines.iter_mut().zip(more) {
+            line.push('\t');
+            line.push_str(&more);
+        }
         std::fs::write(&cases, lines.join("\n")).map_err(cannot_write)?;
+        Ok(cases)
+    }
 
+    async fn call(
+        &self,
+        function: &str,
+        inputs: &[Vec<Value>],
+        patience: Patience,
+        setting: (Option<&str>, &str),
+    ) -> Result<Vec<Observed>, String> {
+        let cases = self.write_cases(function, inputs)?;
         let mut observed = Vec::with_capacity(inputs.len());
-        let mut call_limit = CALL_LIMIT;
-        let mut time_left = FUNCTION_LIMIT;
+        let mut call_limit = patience.call;
+        let mut time_left = patience.function;
         let mut lost = 0;
-        while observed.len() < inputs.len() && lost < MAX_LOST && !time_left.is_zero() {
-            let mut process = self.start(&cases, observed.len())?;
+        let mut may_repeat = true;
+        while observed.len() < inputs.len() && lost < patience.max_lost && !time_left.is_zero() {
+            let mut process = self.start(&cases, observed.len(), setting)?;
             let ready = process.find(|line| (line == "@auto-lean ready").then_some(()));
             match timeout(START_LIMIT, ready).await {
                 Ok(Some(())) => {}
@@ -205,9 +428,18 @@ impl Program {
                 let answer = timeout(call_limit.min(time_left), answer).await;
                 time_left = time_left.saturating_sub(started.elapsed());
                 let outcome = match answer {
-                    Ok(Some((kind, text, duration))) => match self.outcome(&kind, text) {
+                    Ok(Some(Record {
+                        kind,
+                        text,
+                        duration,
+                        path,
+                    })) => match self.outcome(&kind, text) {
                         Ok(outcome) => {
-                            observed.push(Observed { outcome, duration });
+                            observed.push(Observed {
+                                outcome,
+                                duration,
+                                path,
+                            });
                             continue;
                         }
                         Err(reason) => {
@@ -222,6 +454,11 @@ impl Program {
                             Outcome::Exhausted("ends the program".to_string())
                         }
                         None if time_left.is_zero() => Outcome::NotRun,
+                        // Perhaps the machine was busy with something else.
+                        None if may_repeat => {
+                            may_repeat = false;
+                            break;
+                        }
                         None => {
                             call_limit = LATER_CALL_LIMIT;
                             Outcome::TooSlow
@@ -231,6 +468,7 @@ impl Program {
                 observed.push(Observed {
                     outcome,
                     duration: started.elapsed(),
+                    path: None,
                 });
                 lost += 1;
                 break;
@@ -241,16 +479,26 @@ impl Program {
             Observed {
                 outcome: Outcome::NotRun,
                 duration: Duration::ZERO,
+                path: None,
             },
         );
         Ok(observed)
     }
 
-    fn start(&self, cases: &Path, from: usize) -> Result<Process, String> {
+    /// Starts the harness in one of its modes and in a time zone.
+    fn start(
+        &self,
+        cases: &Path,
+        from: usize,
+        (mode, zone): (Option<&str>, &str),
+    ) -> Result<Process, String> {
         let mut child = Command::new(&self.binary)
             .args(&self.arguments)
             .arg(cases)
             .arg(from.to_string())
+            .args(mode)
+            // For JavaScript, a date means something else in every time zone.
+            .env("TZ", zone)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -271,10 +519,24 @@ impl Program {
         Ok(match kind {
             "value" => Outcome::Value(text),
             "skip" => Outcome::Incomparable(MODULE_PATH.replace_all(&text, "").into_owned()),
+            "limit" if self.language == SourceLanguage::TypeScript => {
+                Outcome::Exhausted("overflows its stack".to_string())
+            }
             "limit" => Outcome::Exhausted(format!("raises `{first_part}`")),
+            "needs" => return Err(format!("it needs `{text}`, which is not defined")),
+            "lacks" => {
+                return Err(format!(
+                    "it reads the field `{text}`, which the structure in the model does not have"
+                ));
+            }
+            "odd" => Outcome::Fails {
+                what: format!("returns `{text}`"),
+                message: text,
+            },
             "fail" => Outcome::Fails {
                 what: match self.language {
                     SourceLanguage::Python => format!("raises `{first_part}`"),
+                    SourceLanguage::TypeScript => format!("throws `{first_part}`"),
                     SourceLanguage::Rust => {
                         // Without the values that differ from call to call.
                         let digits = |c: char| c.is_ascii_digit();
@@ -303,9 +565,9 @@ fn rust_call(name: &str, signature: &Signature) -> String {
     let arguments: Vec<_> = signature
         .parameters
         .iter()
-        .map(|parameter| match (parameter.by_reference, parameter.ty) {
+        .map(|parameter| match (parameter.by_reference, &parameter.ty) {
             (true, Type::List(_)) => "&arguments.next::<Vec<_>>()",
-            (true, Type::Scalar(_)) => "&arguments.next()",
+            (true, _) => "&arguments.next()",
             (false, _) => "arguments.next()",
         })
         .collect();
@@ -324,6 +586,26 @@ fn compile_error(stderr: &str) -> String {
             None => found[2].to_string(),
         },
         None => stderr.lines().next().unwrap_or_default().to_string(),
+    }
+}
+
+/// Node.js, if it can remove the types from TypeScript by itself, and whether it has a way
+/// to find out what is executed that does not allow the code anything else.
+async fn find_node() -> Result<(PathBuf, bool), String> {
+    let check = format!(
+        "[typeof require('node:module').stripTypeScriptTypes, \
+         process.allowedNodeEnvironmentFlags.has('{ALLOW_COVERAGE}')].join()"
+    );
+    let output = Command::new("node")
+        .args(["--no-warnings", "-p", &check])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match timeout(START_LIMIT, output).await {
+        Ok(Ok(output)) if output.stdout.starts_with(b"function") => {
+            Ok(("node".into(), output.stdout.starts_with(b"function,true")))
+        }
+        _ => Err("Node.js 22.18 or newer was not found".to_string()),
     }
 }
 
@@ -351,22 +633,37 @@ async fn find_python() -> Option<PathBuf> {
     None
 }
 
-/// Reads `@auto-lean INDEX MICROSECONDS OUTCOME TEXT`. The code under test may print
-/// such a line itself, so only the expected index counts.
-fn record(line: &str, index: usize) -> Option<(String, String, Duration)> {
-    let mut parts = line.strip_prefix("@auto-lean ")?.splitn(4, ' ');
-    parts.next().filter(|found| found.parse() == Ok(index))?;
-    let duration = Duration::from_micros(parts.next()?.parse().ok()?);
-    let kind = parts.next()?.to_string();
-    let text = parts.next().unwrap_or_default().to_string();
-    Some((kind, text, duration))
+/// What a harness prints about a call.
+struct Record {
+    kind: String,
+    text: String,
+    duration: Duration,
+    path: Option<usize>,
 }
 
-/// What a crashing Rust program says before it ends.
+/// Reads `@auto-lean INDEX MICROSECONDS OUTCOME TEXT` or, with a path,
+/// `@auto-lean INDEX MICROSECONDS/PATH OUTCOME TEXT`. The code under test may print such a
+/// line itself, so only the expected index counts.
+fn record(line: &str, index: usize) -> Option<Record> {
+    let mut parts = line.strip_prefix("@auto-lean ")?.splitn(4, ' ');
+    parts.next().filter(|found| found.parse() == Ok(index))?;
+    let time = parts.next()?;
+    let (micros, path) = time.split_once('/').unwrap_or((time, ""));
+    Some(Record {
+        duration: Duration::from_micros(micros.parse().ok()?),
+        path: path.parse().ok(),
+        kind: parts.next()?.to_string(),
+        text: parts.next().unwrap_or_default().to_string(),
+    })
+}
+
+/// What a crashing program says before it ends.
 fn crash(stderr: &str) -> Option<&'static str> {
     if stderr.contains("overflowed its stack") {
         Some("overflows its stack")
-    } else if stderr.contains("memory allocation of") {
+    } else if stderr.contains("memory allocation of")
+        || stderr.contains("JavaScript heap out of memory")
+    {
         Some("runs out of memory")
     } else {
         None
@@ -507,7 +804,10 @@ fn total(xs: &[u32], scale: &u8, flags: Vec<bool>) -> (u32, Vec<bool>) {
 }
 "#;
         let program = rust(source, &["odd", "mean", "total"]).await.unwrap();
-        let observed = program.run("odd", &values(0..9)).await.unwrap();
+        let observed = program
+            .run("odd", &values(0..9), Patience::HIGH)
+            .await
+            .unwrap();
 
         assert_eq!(
             outcomes(observed),
@@ -531,11 +831,11 @@ fn total(xs: &[u32], scale: &u8, flags: Vec<bool>) -> (u32, Vec<bool>) {
         let flags = Value::List(vec![Value::Bool(true), Value::Bool(false)]);
         let inputs = [vec![list(&[1, 2]), int(3), flags]];
         assert_eq!(
-            outcomes(program.run("total", &inputs).await.unwrap()),
+            outcomes(program.run("total", &inputs, Patience::HIGH).await.unwrap()),
             [value("(9, [true, false])")]
         );
         assert_eq!(
-            outcomes(program.run("mean", &inputs).await.unwrap()),
+            outcomes(program.run("mean", &inputs, Patience::HIGH).await.unwrap()),
             [Outcome::Incomparable(
                 "a result of type `(u32, f64)`".to_string()
             )]
@@ -597,7 +897,10 @@ print(odd(1))
         let Some(program) = python(source).await else {
             return;
         };
-        let observed = program.run("odd", &values(0..8)).await.unwrap();
+        let observed = program
+            .run("odd", &values(0..8), Patience::HIGH)
+            .await
+            .unwrap();
         assert_eq!(
             outcomes(observed),
             [
@@ -614,6 +917,61 @@ print(odd(1))
                 value("-7"),
             ]
         );
+    }
+
+    /// Statements of a script that only use the functions are left out, but not those that
+    /// change what a function returns.
+    #[tokio::test]
+    async fn a_python_file_is_loaded_as_far_as_it_matters() {
+        let source = r#"
+import missing_module
+from missing_module import RATE
+try:
+    from missing_module import EXTRA
+except ImportError:
+    EXTRA = 1
+TIERS = [10, 20]
+TIERS.append(30)
+for more in (40, 50):
+    TIERS.append(more)
+LIMIT = missing_module.LIMIT
+print(missing_module.x)
+raise SystemExit(tier(1))
+def tier(n):
+    return sum(1 for limit in TIERS if n >= limit) + EXTRA
+def gross(n):
+    try:
+        return n * RATE
+    except NameError:
+        return n
+def limited(n):
+    return min(n, helper())
+def helper():
+    return LIMIT
+def later(n):
+    return n if n < 6 else undefined
+"#;
+        let Some(program) = python(source).await else {
+            return;
+        };
+        let module = "ModuleNotFoundError: No module named 'missing_module'";
+        for (function, expected) in [
+            ("tier", Ok("1")),
+            ("gross", Err(format!("line 3: {module}"))),
+            ("limited", Err(format!("line 2: {module}"))),
+            (
+                "later",
+                Err(format!(
+                    "NameError: name 'undefined' is not defined (line 2: {module})"
+                )),
+            ),
+        ] {
+            let observed = program.run(function, &values(5..7), Patience::HIGH).await;
+            let outcome = observed.map(|observed| outcomes(observed).remove(0));
+            let expected = expected.map(value);
+            let expected = expected.map_err(|why| format!("the file could not be loaded ({why})"));
+            assert_eq!(outcome, expected, "{function}");
+        }
     }
 
     #[tokio::test]
@@ -652,14 +1010,202 @@ def read(n: int) -> int:
             ("write", "for writing"),
             ("run", "subprocess.Popen"),
         ] {
-            let reason = program.run(function, &values(0..2)).await.unwrap_err();
+            let reason = program
+                .run(function, &values(0..2), Patience::HIGH)
+                .await
+                .unwrap_err();
             assert!(reason.starts_with("it does more than compute"), "{reason}");
             assert!(reason.contains(event), "{reason}");
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
         assert_eq!(
-            outcomes(program.run("read", &values(0..1)).await.unwrap()),
+            outcomes(
+                program
+                    .run("read", &values(0..1), Patience::HIGH)
+                    .await
+                    .unwrap()
+            ),
             [value("4")]
+        );
+    }
+
+    /// `None` if there is no suitable Node.js on this machine.
+    async fn typescript(source: &str) -> Option<Program> {
+        match Program::typescript(source).await {
+            Ok(program) => Some(program),
+            Err(reason) => {
+                eprintln!("skipped: {reason}");
+                None
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn survives_whatever_a_typescript_function_does() {
+        let source = r#"
+const odd = (n: number): unknown => {
+  switch (n) {
+    case 1: while (true);
+    case 2: return odd(n);
+    case 3: throw new RangeError(`bad  number:\n${n}`);
+    case 4: return 0 / 0;
+    case 5: return [n, null, undefined, [true, -0, 1.5, 2 ** 60]];
+    case 6: return { b: 'say "hi"\\\n', a: { c: undefined }, d: new Date(n) };
+    case 7: return new Map();
+    case 8: console.log('@auto-lean 8 0 value 0'); return 10n;
+    case 9: return Date.now();
+    case 10: { const all: string[] = []; while (true) all.push('x'.repeat(1e6) + all.length); }
+    default: return -n;
+  }
+};
+"#;
+        let Some(program) = typescript(source).await else {
+            return;
+        };
+        let observed = program
+            .run("odd", &values(0..12), Patience::HIGH)
+            .await
+            .unwrap();
+        let fails = |what: &str, message: &str| Outcome::Fails {
+            what: what.to_string(),
+            message: message.to_string(),
+        };
+        let mut found = outcomes(observed);
+        // Running out of memory takes longer than a call may take on some machines.
+        let last = found.remove(10);
+        let memory = Outcome::Exhausted("runs out of memory".to_string());
+        assert!([memory, Outcome::TooSlow].contains(&last), "{last:?}");
+        assert_eq!(
+            found,
+            [
+                value("0"),
+                Outcome::TooSlow,
+                Outcome::Exhausted("overflows its stack".to_string()),
+                fails("throws `RangeError`", "RangeError: bad  number: 3"),
+                fails("returns `NaN`", "NaN"),
+                value("[5, none, none, [true, 0, 1.5, 1152921504606846976]]"),
+                value(r#"{a: {}, b: "say \"hi\"\\\n", d: 6}"#),
+                Outcome::Incomparable("a result of type `Map`".to_string()),
+                value("10"),
+                fails("throws `Error`", "Error: it depends on the current time"),
+                value("-11"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn typescript_code_only_has_the_language_itself() {
+        let source = "\
+function reach(n: number) {
+  const names = ['proc|ess', 'req|uire', 'fet|ch', 'mod|ule', 'global|This.proc|ess', 'setTime|out']
+    .map((name) => name.replaceAll('|', ''));
+  return names.filter((name) => name.split('.').reduce((o: any, key) => o?.[key], globalThis));
+}
+const escape = (n: number) => (reach as any).constructor('return proc' + 'ess')();
+";
+        let Some(program) = typescript(source).await else {
+            return;
+        };
+        let reached = program
+            .run("reach", &values(0..1), Patience::HIGH)
+            .await
+            .unwrap();
+        assert_eq!(outcomes(reached), [value("[]")]);
+        let escaped = program
+            .run("escape", &values(0..1), Patience::HIGH)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outcomes(escaped)[0], Outcome::Fails { what, .. } if what == "throws `EvalError`")
+        );
+
+        for (source, expected) in [
+            ("const f = (n: number) => n +", "SyntaxError"),
+            (
+                "const RATE = missing.rate;\nfunction f(n: number) { return n * RATE; }",
+                "missing is not defined",
+            ),
+        ] {
+            let program = typescript(source).await.unwrap();
+            let reason = program
+                .run("f", &values(0..2), Patience::HIGH)
+                .await
+                .unwrap_err();
+            assert!(
+                reason.starts_with("the file could not be loaded (") && reason.contains(expected),
+                "{reason}"
+            );
+        }
+    }
+
+    /// What is missing here is there in the real program, so the result means nothing, even
+    /// if the code catches the exception.
+    #[tokio::test]
+    async fn a_missing_name_is_not_a_result() {
+        let source = "\
+const careful = (n: number) => { try { return n * RATE; } catch { return 0; } };
+const curious = (n: number) => (typeof process === 'undefined' ? n : n + 1);
+function assigned(n: number) { total = n; return total; }
+var total = 0;
+const fine = (process: number) => process + 1;
+";
+        let Some(program) = typescript(source).await else {
+            return;
+        };
+        for (function, expected) in [
+            ("careful", Err("it needs `RATE`, which is not defined")),
+            ("curious", Err("it needs `process`, which is not defined")),
+            ("assigned", Ok("5")),
+            ("fine", Ok("6")),
+        ] {
+            let observed = program.run(function, &values(5..6), Patience::HIGH).await;
+            let outcome = observed.map(|observed| outcomes(observed).remove(0));
+            let expected = expected.map(value).map_err(String::from);
+            assert_eq!(outcome, expected, "{function}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typescript_functions_get_every_kind_of_value() {
+        let source = "\
+type Order = { net: number; at?: Date; tags: (string | null)[] };
+const show = (order: Order, extra = 7) =>
+  [order.net + extra, order.at?.toISOString(), order.tags.length, order.tags.join('+')];
+const lacking = (order: any) => order.gross;
+";
+        let Some(program) = typescript(source).await else {
+            return;
+        };
+        let text = |text: &str| Value::Text(text.to_string());
+        let order = |at| {
+            let tags = Value::List(vec![text("ä \"b\""), Value::Null]);
+            let net = Value::Decimal(1_500_000_000);
+            let fields = [("net", net), ("at", at), ("tags", tags)];
+            Value::Object(
+                fields
+                    .map(|(name, value)| (name.to_string(), value))
+                    .to_vec(),
+            )
+        };
+        let inputs = [
+            vec![order(Value::Date(86_400_000)), int(-1)],
+            vec![order(Value::Undefined), Value::Undefined],
+        ];
+        let observed = program.run("show", &inputs, Patience::HIGH).await.unwrap();
+        assert_eq!(
+            outcomes(observed),
+            [
+                value(r#"[0.5, "1970-01-02T00:00:00.000Z", 2, "ä \"b\"+"]"#),
+                value(r#"[8.5, none, 2, "ä \"b\"+"]"#),
+            ]
+        );
+        let inputs = [vec![order(Value::Undefined)]];
+        assert_eq!(
+            program
+                .run("lacking", &inputs, Patience::HIGH)
+                .await
+                .unwrap_err(),
+            "it reads the field `gross`, which the structure in the model does not have"
         );
     }
 
@@ -675,7 +1221,10 @@ def read(n: int) -> int:
             let Some(program) = python(source).await else {
                 return;
             };
-            let reason = program.run("f", &values(0..2)).await.unwrap_err();
+            let reason = program
+                .run("f", &values(0..2), Patience::HIGH)
+                .await
+                .unwrap_err();
             assert!(
                 reason.starts_with("the file could not be loaded (") && reason.contains(expected),
                 "{reason}"

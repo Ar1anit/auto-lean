@@ -1,4 +1,4 @@
-//! Command-line interface: `auto-lean verify | solve | prove-code`.
+//! Command-line interface: `auto-lean verify | solve | prove-code | list | guide`.
 
 use std::fmt::Display;
 use std::io::Write as _;
@@ -22,13 +22,25 @@ use auto_lean::lean::guard;
 use auto_lean::lean::{
     AuditOutcome, LeanDiagnostic, LeanOutput, LeanRunner, Severity, Spec, Target, Violation,
 };
+use auto_lean::translator::check::{CheckStatus, CheckedTheorem, CodeCheck, check_code};
+use auto_lean::translator::imports::Project;
+use auto_lean::translator::list::{Calculation, calculations, source_files};
 use auto_lean::translator::{
-    Compared, Comparison, SourceLanguage, SpecProblem, TranslateEvent, Translation, Translator,
+    Caveat, Compared, ComparedFunction, Comparison, Differences, Mismatch, SourceLanguage,
+    SpecProblem, TranslateEvent, Translation, Translator, choose_function,
 };
 
 /// Environment variable naming the script the `mock` provider replays.
 const MOCK_SCRIPT_ENV: &str = "AUTO_LEAN_MOCK_SCRIPT";
 
+/// How a coding agent can use this tool with its own language model. The front matter
+/// makes it a skill for agents that support those.
+const GUIDE: &str = include_str!("../skills/auto-lean/SKILL.md");
+/// What the guide only mentions, because few proofs need it.
+const ROUNDING: &str = include_str!("../skills/auto-lean/rounding.lean");
+
+/// How many parts of the code that no input reached are listed in the verdict.
+const MAX_PARTS: usize = 3;
 /// Lines of a diagnostic shown before the rest is elided (see `--verbose`).
 const EXCERPT_LINES: usize = 14;
 
@@ -39,8 +51,9 @@ const EXIT_ERROR: u8 = 2;
 #[command(
     name = "auto-lean",
     version,
-    about = "Prove Lean 4 theorems and verify pure Python/Rust functions with an LLM in a compiler-feedback loop",
-    after_help = "Exit status: 0 = verified, 1 = not verified, 2 = error.\n\
+    about = "Prove Lean 4 theorems and verify pure Python, Rust and TypeScript functions with an LLM in a compiler-feedback loop",
+    after_help = "Coding agents: run `auto-lean guide` first.\n\
+                  Exit status: 0 = verified, 1 = not verified, 2 = error.\n\
                   Environment: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENAI_BASE_URL, \
                   FOUNDRY_RESOURCE_ENDPOINT, FOUNDRY_API_KEY, AUTO_LEAN_LEAN_BIN."
 )]
@@ -71,6 +84,14 @@ enum Command {
         /// kept intact and that the proofs only use standard axioms
         #[arg(long, value_name = "PATH")]
         spec: Option<PathBuf>,
+        /// Python, Rust, TypeScript or JavaScript file the Lean file is about: also check
+        /// that its models do what the code does, by running both on the same inputs
+        #[arg(long, value_name = "PATH")]
+        source: Option<PathBuf>,
+        /// With --source: do not run the source code. Without the comparison, the result is
+        /// NOT COMPARED at best
+        #[arg(long, requires = "source")]
+        no_run: bool,
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
@@ -84,20 +105,50 @@ enum Command {
         options: ProverOptions,
     },
 
-    /// Translate a pure Python (.py) or Rust (.rs) function to Lean 4 and prove its invariants
+    /// Translate a pure Python, Rust, TypeScript or JavaScript function to Lean 4 and prove its invariants
     ProveCode {
         /// Source file containing the function
         path: PathBuf,
+        /// The function to translate, if the file has several
+        #[arg(long, value_name = "NAME")]
+        function: Option<String>,
         /// Stop after generating the Lean spec (theorems still end in `sorry`)
         #[arg(long)]
         spec_only: bool,
-        /// Do not run the source code. By default, its functions are called with up
-        /// to 100 inputs each to check that the Lean model returns the same results
+        /// Do not run the source code. By default, its functions are called with
+        /// thousands of inputs to check that the Lean model returns the same results
         #[arg(long)]
         no_run: bool,
         #[command(flatten)]
         options: ProverOptions,
     },
+
+    /// List the functions of a project that calculate something and can be checked
+    List {
+        /// Files or directories to look through
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// Also list functions that probably cannot be checked as they are, and why
+        #[arg(long)]
+        all: bool,
+        /// Print the list as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print instructions for coding agents, which write the proofs themselves and have
+    /// them checked with `verify --source`
+    Guide {
+        /// Print something else that the instructions refer to
+        #[arg(value_enum)]
+        topic: Option<Topic>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Topic {
+    /// A Lean model of JavaScript's rounding, to be copied into a proof
+    Rounding,
 }
 
 #[derive(Args)]
@@ -165,14 +216,131 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     };
 
     match cli.command {
-        Command::Verify { path, spec, json } => app.verify(&path, spec.as_deref(), json).await,
+        Command::Verify {
+            path,
+            spec,
+            source: Some(source),
+            no_run,
+            json,
+        } => {
+            let files = (path.as_path(), source.as_path(), spec.as_deref());
+            app.verify_code(files, no_run, json).await
+        }
+        Command::Verify {
+            path, spec, json, ..
+        } => app.verify(&path, spec.as_deref(), json).await,
         Command::Solve { path, options } => app.solve(&path, &options).await,
+        Command::List { paths, all, json } => list(&paths, all, json),
+        Command::Guide { topic } => {
+            print!("{}", topic.map_or(GUIDE, |Topic::Rounding| ROUNDING));
+            Ok(ExitCode::SUCCESS)
+        }
         Command::ProveCode {
             path,
+            function,
             spec_only,
             no_run,
             options,
-        } => app.prove_code(&path, spec_only, no_run, &options).await,
+        } => {
+            app.prove_code(&path, function, spec_only, no_run, &options)
+                .await
+        }
+    }
+}
+
+/// A calculation and the file it is in, as printed by `list --json`.
+#[derive(Serialize)]
+struct Listed {
+    file: String,
+    #[serde(flatten)]
+    calculation: Calculation,
+}
+
+fn list(paths: &[PathBuf], all: bool, json: bool) -> Result<ExitCode> {
+    let mut files = Vec::new();
+    for path in paths {
+        let below = source_files(path);
+        files.extend(below.with_context(|| format!("failed to read {}", path.display()))?);
+    }
+    let mut found = Vec::new();
+    let mut project = Project::default();
+    for file in &files {
+        let language = SourceLanguage::from_path(file)?;
+        let source =
+            std::fs::read(file).with_context(|| format!("failed to read {}", file.display()))?;
+        let source = String::from_utf8_lossy(&source);
+        let mut calculations = calculations(&source, language);
+        if calculations.iter().any(|one| one.obstacle.is_some()) {
+            // Perhaps what is missing is in another file.
+            let complete = with_imports(&mut project, file, &source, language);
+            let again = auto_lean::translator::list::calculations(&complete, language);
+            for calculation in &mut calculations {
+                let mut again = again.iter();
+                if let Some(same) = again.find(|other| other.name == calculation.name) {
+                    calculation.obstacle.clone_from(&same.obstacle);
+                }
+            }
+        }
+        let file = file.strip_prefix(".").unwrap_or(file).display().to_string();
+        found.extend(calculations.into_iter().map(|calculation| Listed {
+            file: file.clone(),
+            calculation,
+        }));
+    }
+    let total = found.len();
+    let is_ready = |listed: &Listed| listed.calculation.obstacle.is_none();
+    let ready = found.iter().filter(|listed| is_ready(listed)).count();
+    found.retain(|listed| all || is_ready(listed));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut file = "";
+    for listed in &found {
+        if listed.file != file {
+            file = &listed.file;
+            println!("{}", style(file).bold());
+        }
+        let calculation = &listed.calculation;
+        println!(
+            "{:>6}  {}({})",
+            calculation.line,
+            calculation.name,
+            clip(&calculation.parameters, 1, 100)
+        );
+        if let Some(obstacle) = &calculation.obstacle {
+            println!("          {}", style(obstacle).yellow());
+        }
+    }
+    if !found.is_empty() {
+        println!();
+    }
+    print!(
+        "{} in {} can be checked.",
+        count(ready, "calculation"),
+        count(files.len(), "file")
+    );
+    match total - ready {
+        0 => println!(),
+        more if all => println!(" For {more} more, something is in the way."),
+        more => println!(" For {more} more, something is in the way; see --all."),
+    }
+    println!("Calculations inside classes and other functions are not listed.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The source with what it needs from other files of the project. Python finds that itself,
+/// and Rust files have to work on their own.
+fn with_imports(
+    project: &mut Project,
+    path: &Path,
+    source: &str,
+    language: SourceLanguage,
+) -> String {
+    match language {
+        SourceLanguage::TypeScript => project.inline(path, source),
+        SourceLanguage::Python | SourceLanguage::Rust => source.to_string(),
     }
 }
 
@@ -225,13 +393,7 @@ impl App {
 
     async fn verify(&self, path: &Path, spec_path: Option<&Path>, json: bool) -> Result<ExitCode> {
         let source = read(path)?;
-        let spec = match spec_path {
-            Some(spec_path) => Some(
-                Spec::parse(&read(spec_path)?)
-                    .with_context(|| format!("{} cannot be used as a spec", spec_path.display()))?,
-            ),
-            None => None,
-        };
+        let spec = spec_path.map(read_spec).transpose()?;
 
         // The guard is a pure text check; it runs whether or not Lean succeeds.
         let violations = match &spec {
@@ -248,7 +410,7 @@ impl App {
         let mut axioms = None;
         if let Some(audit) = spec.as_ref().and_then(Spec::axiom_audit) {
             if output.success() && violations.is_empty() {
-                let audited = format!("{source}{}", audit.commands());
+                let audited = format!("{}{}", guard::as_read(&source), audit.commands());
                 let audit_output = self.runner.check_source(&audited).await?;
                 axioms = Some(audit.evaluate(&audit_output.stdout));
             }
@@ -417,6 +579,164 @@ impl App {
         }
     }
 
+    // -- verify --source ----------------------------------------------------
+
+    async fn verify_code(
+        &self,
+        (path, source_path, spec_path): (&Path, &Path, Option<&Path>),
+        no_run: bool,
+        json: bool,
+    ) -> Result<ExitCode> {
+        let language = SourceLanguage::from_path(source_path)?;
+        let source = read(source_path)?;
+        let source = with_imports(&mut Project::default(), source_path, &source, language);
+        let proof = read(path)?;
+        let original = spec_path.map(read_spec).transpose()?;
+        let check = check_code(
+            &self.runner,
+            &source,
+            language,
+            &proof,
+            original.as_ref(),
+            !no_run,
+        )
+        .await?;
+
+        if json {
+            let report = CodeReport::new(path, source_path, &check);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            self.print_code_check(path, &check);
+        }
+        Ok(match check.status {
+            CheckStatus::Verified => ExitCode::SUCCESS,
+            _ => ExitCode::from(EXIT_NOT_VERIFIED),
+        })
+    }
+
+    fn print_code_check(&self, path: &Path, check: &CodeCheck) {
+        let row = |name: &str, passed: Option<bool>, text: &str| {
+            let verdict = match passed {
+                Some(true) => style("PASS").green(),
+                Some(false) => style("FAIL").red(),
+                None => style("?   ").yellow(),
+            };
+            println!(
+                "  {}{}  {text}",
+                style(format!("{name:<8}")).bold(),
+                verdict.bold()
+            );
+        };
+        let detail = |text: &str| {
+            for line in text.lines() {
+                println!("            {line}");
+            }
+        };
+
+        let rules = check.lean.is_some();
+        row(
+            "guard",
+            Some(rules),
+            match rules {
+                true => "no rule is broken",
+                false => "the file breaks the rules; Lean was not run",
+            },
+        );
+        if !rules {
+            check.problems.iter().for_each(|problem| detail(problem));
+        }
+
+        for function in compared_functions(check) {
+            let name = &function.name;
+            match &function.result {
+                Compared::Agrees { .. } => {
+                    let inputs = describe_inputs(&function.result);
+                    let text = format!("does what `{name}` does on {inputs}");
+                    row("model", Some(true), &text);
+                    notes(&function.result).iter().for_each(|note| detail(note));
+                }
+                Compared::NotCompared(reason) => {
+                    let text = format!("not compared with `{name}`: {reason}");
+                    row("model", None, &text);
+                }
+            }
+        }
+        if let Some(Err(differences)) = &check.comparison {
+            row("model", Some(false), &describe_differences(differences));
+            let examples = differences.examples.iter();
+            examples.for_each(|mismatch| detail(&mismatch.to_string()));
+        }
+
+        if let Some(output) = &check.lean {
+            let errors: Vec<_> = check
+                .diagnostics
+                .iter()
+                .filter(|one| one.is_error())
+                .collect();
+            let text = match output.timed_out {
+                true => format!("timed out after {:.0}s", output.duration.as_secs_f64()),
+                false => format!(
+                    "{} in {:.2}s",
+                    count(errors.len(), "error"),
+                    output.duration.as_secs_f64()
+                ),
+            };
+            row("lean", Some(output.success()), &text);
+            for line in self.error_lines(&check.diagnostics) {
+                detail(&line);
+            }
+            if !output.success() && errors.is_empty() {
+                detail(&self.excerpt(output.combined().trim()));
+            }
+        }
+        match &check.axioms {
+            Some(AuditOutcome::Clean(axioms)) => {
+                row("axioms", Some(true), &describe_axioms(axioms));
+            }
+            Some(AuditOutcome::Tainted(tainted)) => {
+                row("axioms", Some(false), "non-standard axioms");
+                for theorem in tainted {
+                    let axioms = theorem.axioms.join(", ");
+                    detail(&format!("`{}` depends on {axioms}", theorem.name));
+                }
+            }
+            Some(AuditOutcome::Inconclusive(reason)) => row("axioms", Some(false), reason),
+            None => {}
+        }
+        let is_impossible = |one: &CheckedTheorem| one.proven && one.counterexample().is_some();
+        if check.theorems.iter().any(is_impossible) {
+            row("trial", Some(false), "something that is proven is false");
+            check.problems.iter().for_each(|problem| detail(problem));
+        }
+
+        println!();
+        for theorem in check
+            .theorems
+            .iter()
+            .filter(|theorem| !theorem.about.is_empty() || !theorem.proven)
+        {
+            let (mark, verdict) = match (theorem.counterexample(), theorem.proven) {
+                (Some(_), _) => (style("✗").red(), "false"),
+                (None, true) => (style("✓").green(), "proven"),
+                (None, false) => (style("✗").yellow(), "not proven"),
+            };
+            println!("  {mark} {verdict}: {} {}", theorem.name, theorem.statement);
+            if let Some(values) = theorem.counterexample() {
+                println!("      for example with {values}");
+            }
+        }
+        let (word, sentence) = verdict(check);
+        let word = match check.status {
+            CheckStatus::Verified => style(word).green(),
+            CheckStatus::NotCompared | CheckStatus::Incomplete => style(word).yellow(),
+            _ => style(word).red(),
+        };
+        println!("\n{}  {}\n{sentence}", word.bold(), path.display());
+        if check.status == CheckStatus::Verified {
+            reservations(check).iter().for_each(|one| println!("{one}"));
+        }
+    }
+
     // -- solve --------------------------------------------------------------
 
     async fn solve(&self, path: &Path, options: &ProverOptions) -> Result<ExitCode> {
@@ -449,12 +769,15 @@ impl App {
     async fn prove_code(
         &self,
         path: &Path,
+        function: Option<String>,
         spec_only: bool,
         no_run: bool,
         options: &ProverOptions,
     ) -> Result<ExitCode> {
         let language = SourceLanguage::from_path(path)?;
         let source = read(path)?;
+        let function = choose_function(&source, language, function.as_deref())?;
+        let source = with_imports(&mut Project::default(), path, &source, language);
         let file_name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -470,7 +793,9 @@ impl App {
         section("Translating to Lean 4");
         let translation = Translator::new(llm.as_ref(), &self.runner)
             .with_lean_version(Some(lean_version.clone()))
+            .with_function(function)
             .with_comparison(!no_run)
+            .with_trials(true)
             .translate(
                 &source,
                 language,
@@ -481,7 +806,10 @@ impl App {
             )
             .await?;
         show_spec(&translation);
-        let scope = describe_comparison(translation.comparison.as_ref());
+        let comparison = translation.comparison.as_ref();
+        let functions = comparison.map_or(&[][..], |comparison| &comparison.functions);
+        let scope = [vec![describe_comparison(comparison)], caveats(functions)];
+        let scope = scope.concat().join("\n");
 
         if spec_only {
             emit(&translation.spec, options.out.as_deref(), "spec")?;
@@ -491,6 +819,18 @@ impl App {
                 count(translation.targets.len(), "theorem")
             );
             return Ok(ExitCode::SUCCESS);
+        }
+
+        // Nobody can prove a theorem that is false.
+        if let Some((name, values)) = translation.refuted() {
+            eprintln!(
+                "\n{} `{name}` is false, for example with {values} ({:.1}s)\n\n\
+                 Either the code has a bug, or the theorem expects something that the code does \
+                 not promise.\n{scope}",
+                red("NOT VERIFIED").bold(),
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(ExitCode::from(EXIT_NOT_VERIFIED));
         }
 
         section("Proving");
@@ -559,14 +899,14 @@ impl App {
                 for function in &comparison.functions {
                     let name = &function.name;
                     match &function.result {
-                        Compared::Agrees { inputs, notes } => {
-                            let inputs = count(*inputs, "input");
+                        Compared::Agrees { .. } => {
+                            let inputs = describe_inputs(&function.result);
                             step(
                                 "model",
                                 true,
                                 format!("does what `{name}` does on {inputs}"),
                             );
-                            notes.iter().for_each(detail);
+                            notes(&function.result).iter().for_each(detail);
                         }
                         Compared::NotCompared(reason) => {
                             let mark = yellow("?");
@@ -576,6 +916,22 @@ impl App {
                                 format!("not compared with `{name}`: {reason}"),
                             );
                         }
+                    }
+                }
+            }
+            TranslateEvent::Tried { trials, .. } => {
+                for (name, trial) in *trials {
+                    let tried = count(trial.tried, "combination");
+                    match &trial.counterexample {
+                        Some(values) => {
+                            step("trial", false, format!("`{name}` is false: {values}"));
+                        }
+                        None if trial.relevant == 0 => {
+                            let mark = yellow("?");
+                            let what = format!("the hypotheses of `{name}` never hold in {tried}");
+                            log("trial", mark, what);
+                        }
+                        None => step("trial", true, format!("`{name}` holds in {tried}")),
                     }
                 }
             }
@@ -603,8 +959,9 @@ impl App {
                     errors
                 }
             }
-            SpecProblem::Differs(mismatches) => {
-                mismatches.iter().map(ToString::to_string).collect()
+            SpecProblem::Differs(differences) => {
+                let examples = differences.examples.iter();
+                examples.map(ToString::to_string).collect()
             }
             SpecProblem::NoCode | SpecProblem::Timeout(_) => Vec::new(),
         }
@@ -801,6 +1158,11 @@ fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
+fn read_spec(path: &Path) -> Result<Spec> {
+    Spec::parse(&read(path)?)
+        .with_context(|| format!("{} cannot be used as a spec", path.display()))
+}
+
 /// Writes the result to `--out`, or prints it to stdout.
 fn emit(content: &str, out: Option<&Path>, what: &str) -> Result<()> {
     match out {
@@ -908,6 +1270,425 @@ fn describe_targets(targets: &[Target]) -> String {
     }
 }
 
+/// The verdict of `verify --source` as one word and in a sentence.
+fn verdict(check: &CodeCheck) -> (&'static str, String) {
+    match check.status {
+        CheckStatus::Verified => (
+            "VERIFIED",
+            describe_comparison(
+                check
+                    .comparison
+                    .as_ref()
+                    .and_then(|found| found.as_ref().ok()),
+            ),
+        ),
+        CheckStatus::NotCompared => (
+            "NOT COMPARED",
+            format!(
+                "The proofs are fine, but nothing shows that the Lean model does what the code \
+                 does{}.",
+                match check.comparison {
+                    None => ", because of --no-run",
+                    Some(_) => "",
+                }
+            ),
+        ),
+        CheckStatus::Incomplete => (
+            "INCOMPLETE",
+            "There are theorems that end in `sorry`. They still need a proof.".to_string(),
+        ),
+        CheckStatus::Failed => ("FAILED", "Lean does not accept the file.".to_string()),
+        CheckStatus::Refuted => {
+            let theorems = check.theorems.iter();
+            let refuted = theorems.filter(|one| one.counterexample().is_some());
+            ("REFUTED", describe_refuted(&refuted.collect::<Vec<_>>()))
+        }
+        CheckStatus::Differs => (
+            "DIFFERS",
+            "The Lean model does not do what the code does, so its theorems say nothing about \
+             the code. Either the model is wrong, or the code does not do what it should."
+                .to_string(),
+        ),
+        CheckStatus::Rejected => (
+            "REJECTED",
+            "The file breaks the rules, so it does not count as a proof.".to_string(),
+        ),
+    }
+}
+
+/// The functions with a model that does what they do, or that could not be compared.
+fn compared_functions(check: &CodeCheck) -> &[ComparedFunction] {
+    match &check.comparison {
+        Some(Ok(comparison)) => &comparison.functions,
+        Some(Err(differences)) => &differences.others,
+        None => &[],
+    }
+}
+
+/// What there is to say about a comparison, one line for each thing.
+fn notes(result: &Compared) -> Vec<String> {
+    let Compared::Agrees { caveats, notes, .. } = result else {
+        return Vec::new();
+    };
+    let missing = caveats.iter().flat_map(|caveat| match caveat {
+        Caveat::Unreached(parts) => {
+            let parts = parts.iter();
+            let parts = parts.map(|part| format!("no input reached `{part}`"));
+            parts.collect()
+        }
+        Caveat::LeftOut(inputs) => {
+            vec![format!(
+                "inputs left out because they took too long: {inputs}"
+            )]
+        }
+        _ => Vec::new(),
+    });
+    notes.iter().cloned().chain(missing).collect()
+}
+
+/// What a reader of a verified file should know before relying on it, one sentence or two for
+/// each thing.
+fn reservations(check: &CodeCheck) -> Vec<String> {
+    let mut found = caveats(compared_functions(check));
+    let doubtful = check.theorems.iter().filter(|one| one.warning().is_some());
+    let (vacuous, untried): (Vec<_>, Vec<_>) = doubtful.partition(|one| one.is_vacuous());
+    let names = |theorems: Vec<&CheckedTheorem>| {
+        let names = theorems.into_iter().map(|theorem| &theorem.name);
+        quoted(names.collect())
+    };
+    if !vacuous.is_empty() {
+        found.push(format!(
+            "Careful: no value that was tried fulfils the hypotheses of {}. If none does, that \
+             says nothing.",
+            names(vacuous)
+        ));
+    }
+    if !untried.is_empty() {
+        found.push(format!(
+            "Careful: the hypotheses of {} could not be tried on values. If they never hold, that \
+             says nothing.",
+            names(untried)
+        ));
+    }
+    if !check.other_definitions.is_empty() {
+        found.push(format!(
+            "Not in the source file, so not compared with anything: {}.",
+            quoted(check.other_definitions.iter().collect())
+        ));
+    }
+    found
+}
+
+fn quoted(names: Vec<&String>) -> String {
+    let names = names.into_iter().map(|name| format!("`{name}`"));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// Where the models of these functions may still be wrong.
+fn caveats(functions: &[ComparedFunction]) -> Vec<String> {
+    let mut found = Vec::new();
+    let with = |wanted: &Caveat| {
+        let affected = functions.iter().filter(|function| {
+            matches!(&function.result, Compared::Agrees { caveats, .. } if caveats.contains(wanted))
+        });
+        affected.map(|function| &function.name).collect::<Vec<_>>()
+    };
+    let without_result = with(&Caveat::NoResult);
+    if !without_result.is_empty() {
+        found.push(format!(
+            "Careful: on some inputs, {} has no result, but its model has one; see the notes.",
+            quoted(without_result)
+        ));
+    }
+    let in_a_zone = with(&Caveat::TimeZone);
+    if !in_a_zone.is_empty() {
+        found.push(format!(
+            "Careful: the result of {} depends on the time zone, and was only compared in UTC.",
+            quoted(in_a_zone)
+        ));
+    }
+    let rounded = with(&Caveat::Rounded);
+    if !rounded.is_empty() {
+        found.push(format!(
+            "Careful: JavaScript rounds decimals, so {} can be off in the last digits where the \
+             model is exact; see the notes.",
+            quoted(rounded)
+        ));
+    }
+    for function in functions {
+        let name = &function.name;
+        let Compared::Agrees { caveats, .. } = &function.result else {
+            continue;
+        };
+        for caveat in caveats {
+            match caveat {
+                Caveat::Unreached(parts) => {
+                    let shown = parts.iter().take(MAX_PARTS);
+                    let shown: Vec<_> = shown.map(|part| format!("`{part}`")).collect();
+                    let more = match parts.len().saturating_sub(MAX_PARTS) {
+                        0 => String::new(),
+                        more => format!(" and {}", count(more, "other part")),
+                    };
+                    found.push(format!(
+                        "Careful: in `{name}`, no input reached {}{more}, so the model may be \
+                         wrong there.",
+                        shown.join(", ")
+                    ));
+                }
+                Caveat::Constant(constant) => found.push(format!(
+                    "Careful: `{name}` returned {constant} on every input. Where it returns \
+                     something else, the model may be wrong.",
+                )),
+                Caveat::Precondition {
+                    name: precondition,
+                    condition,
+                } => found.push(format!(
+                    "Careful: only inputs that meet `{precondition}` were compared, which is \
+                     `{condition}`. With all others, `{name}` may do something else than its \
+                     model.",
+                )),
+                Caveat::LeftOut(inputs) => found.push(format!(
+                    "Careful: {} for `{name}` took too long and were left out, most of them with \
+                     large numbers or long lists. The model may be wrong there.",
+                    count(*inputs, "input")
+                )),
+                Caveat::NoResult | Caveat::TimeZone | Caveat::Rounded => {}
+            }
+        }
+    }
+    found
+}
+
+fn describe_refuted(refuted: &[&CheckedTheorem]) -> String {
+    let [first, others @ ..] = refuted else {
+        return String::new();
+    };
+    let values = first.counterexample().unwrap_or_default();
+    let mut text = format!("`{}` is false, for example with {values}.", first.name);
+    if !others.is_empty() {
+        let names: Vec<_> = others.iter().map(|one| format!("`{}`", one.name)).collect();
+        text.push_str(&format!(" So is {}.", names.join(", and so is ")));
+    }
+    text.push_str(match refuted.iter().any(|one| !one.about.is_empty()) {
+        true => {
+            " Either the code has a bug, or the theorem expects something that the code does not \
+             promise."
+        }
+        false => " It says nothing about the code, so correct or remove it.",
+    });
+    text
+}
+
+/// How many inputs there were, and how large the numbers in them.
+fn describe_inputs(result: &Compared) -> String {
+    let Compared::Agrees {
+        inputs,
+        largest,
+        only_whole,
+        ..
+    } = result
+    else {
+        return "no input".to_string();
+    };
+    let inputs = count(*inputs, "input");
+    let numbers = if *only_whole {
+        "whole numbers"
+    } else {
+        "numbers"
+    };
+    match largest {
+        Some(largest) => format!("{inputs} with {numbers} up to {}", with_commas(*largest)),
+        None => inputs,
+    }
+}
+
+fn with_commas(number: u128) -> String {
+    let digits = number.to_string();
+    let first = digits.len() % 3;
+    let mut groups: Vec<&str> = Vec::new();
+    if first > 0 {
+        groups.push(&digits[..first]);
+    }
+    let rest = &digits[first..];
+    groups.extend((0..rest.len()).step_by(3).map(|at| &rest[at..at + 3]));
+    groups.join(",")
+}
+
+fn describe_differences(differences: &Differences) -> String {
+    format!(
+        "does not do what the code does on {} of {}",
+        differences.count,
+        count(differences.inputs, "input")
+    )
+}
+
+/// Everything `verify --source` found, in the shape printed by `--json`.
+#[derive(Serialize)]
+struct CodeReport<'a> {
+    file: String,
+    source: String,
+    status: CheckStatus,
+    summary: String,
+    problems: &'a [String],
+    model: ModelSection<'a>,
+    theorems: Vec<TheoremSection<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lean: Option<LeanSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    axioms: Option<&'a AuditOutcome>,
+}
+
+#[derive(Serialize)]
+struct TheoremSection<'a> {
+    #[serde(flatten)]
+    theorem: &'a CheckedTheorem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counterexample: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+    /// Missing if the statement cannot be tried on values, or need not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tried: Option<TriedSection>,
+}
+
+#[derive(Serialize)]
+struct TriedSection {
+    inputs: usize,
+    hypotheses_hold: usize,
+}
+
+#[derive(Serialize, Default)]
+struct ModelSection<'a> {
+    compared: Vec<ComparedModel<'a>>,
+    not_compared: Vec<UncomparedModel<'a>>,
+    not_in_source: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    different: Option<DifferentModel<'a>>,
+}
+
+#[derive(Serialize)]
+struct DifferentModel<'a> {
+    count: usize,
+    inputs: usize,
+    examples: Vec<Difference<'a>>,
+}
+
+/// An input on which the model does not do what the code does.
+#[derive(Serialize)]
+struct Difference<'a> {
+    call: &'a str,
+    code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    /// Why the model has no result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_error: Option<&'a str>,
+}
+
+impl<'a> From<&'a Mismatch> for Difference<'a> {
+    fn from(mismatch: &'a Mismatch) -> Self {
+        Self {
+            call: &mismatch.call,
+            code: &mismatch.code,
+            model: mismatch.model.as_deref().ok(),
+            model_error: mismatch.model.as_deref().err().map(String::as_str),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ComparedModel<'a> {
+    function: &'a str,
+    inputs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    largest_number: Option<u128>,
+    /// Whether there were no decimals among the inputs, because the model takes none.
+    only_whole_numbers: bool,
+    notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UncomparedModel<'a> {
+    function: &'a str,
+    reason: &'a str,
+}
+
+impl<'a> CodeReport<'a> {
+    fn new(path: &Path, source: &Path, check: &'a CodeCheck) -> Self {
+        let mut model = ModelSection {
+            not_in_source: &check.other_definitions,
+            ..ModelSection::default()
+        };
+        if let Some(Err(differences)) = &check.comparison {
+            model.different = Some(DifferentModel {
+                count: differences.count,
+                inputs: differences.inputs,
+                examples: differences.examples.iter().map(Into::into).collect(),
+            });
+        }
+        for function in compared_functions(check) {
+            let name = function.name.as_str();
+            match &function.result {
+                Compared::Agrees {
+                    inputs,
+                    largest,
+                    only_whole,
+                    ..
+                } => model.compared.push(ComparedModel {
+                    function: name,
+                    inputs: *inputs,
+                    largest_number: *largest,
+                    only_whole_numbers: *only_whole,
+                    notes: notes(&function.result),
+                }),
+                Compared::NotCompared(reason) => model.not_compared.push(UncomparedModel {
+                    function: name,
+                    reason,
+                }),
+            }
+        }
+        Self {
+            file: path.display().to_string(),
+            source: source.display().to_string(),
+            status: check.status,
+            summary: match check.status {
+                CheckStatus::Verified => [vec![verdict(check).1], reservations(check)]
+                    .concat()
+                    .join(" "),
+                _ => verdict(check).1,
+            },
+            problems: &check.problems,
+            model,
+            theorems: check
+                .theorems
+                .iter()
+                .map(|theorem| TheoremSection {
+                    theorem,
+                    counterexample: theorem.counterexample(),
+                    warning: theorem.warning(),
+                    tried: theorem.trial.as_ref().map(|trial| TriedSection {
+                        inputs: trial.tried,
+                        hypotheses_hold: trial.relevant,
+                    }),
+                })
+                .collect(),
+            lean: check.lean.as_ref().map(|output| LeanSection {
+                passed: output.success(),
+                exit_code: output.exit_code,
+                timed_out: output.timed_out,
+                seconds: output.duration.as_secs_f64(),
+                diagnostics: (check.diagnostics.iter().cloned())
+                    .map(|diagnostic| LeanDiagnostic {
+                        file: path.display().to_string(),
+                        ..diagnostic
+                    })
+                    .collect(),
+            }),
+            axioms: check.axioms.as_ref(),
+        }
+    }
+}
+
 /// What the theorems have to do with the source code.
 fn describe_comparison(comparison: Option<&Comparison>) -> String {
     let Some(comparison) = comparison else {
@@ -918,18 +1699,17 @@ fn describe_comparison(comparison: Option<&Comparison>) -> String {
     let mut unknown = Vec::new();
     for function in &comparison.functions {
         match function.result {
-            Compared::Agrees { inputs, .. } => agreed.push(inputs),
+            Compared::Agrees { inputs, .. } => agreed.push((inputs, &function.result)),
             Compared::NotCompared(_) => unknown.push(format!("`{}`", function.name)),
         }
     }
-    match (agreed.iter().min(), unknown.is_empty()) {
-        (Some(inputs), true) => format!(
-            "The theorems are about the Lean model, which returned the same as the code on {}{} (tested, not proven).",
-            count(*inputs, "input"),
-            if agreed.len() > 1 {
-                " or more per function"
-            } else {
-                ""
+    let fewest = agreed.iter().min_by_key(|(inputs, _)| *inputs);
+    match (fewest, unknown.is_empty()) {
+        (Some((inputs, result)), true) => format!(
+            "The theorems are about the Lean model, which returned the same as the code on {} (tested, not proven).",
+            match agreed.len() {
+                1 => describe_inputs(result),
+                _ => format!("{} or more per function", count(*inputs, "input")),
             }
         ),
         (None, true) => {
@@ -954,7 +1734,9 @@ fn problem_headline(problem: &SpecProblem) -> String {
             count(diagnostics.iter().filter(|d| d.is_error()).count(), "error")
         ),
         SpecProblem::Timeout(_) => problem.summary(),
-        SpecProblem::Differs(_) => "the model does not do what the code does".to_string(),
+        SpecProblem::Differs(differences) => {
+            format!("the model {}", describe_differences(differences))
+        }
     }
 }
 
@@ -1013,7 +1795,6 @@ mod tests {
     use super::*;
     use auto_lean::agent::llm::{DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL};
     use auto_lean::lean::{LEAN_BIN_ENV, STANDARD_AXIOMS};
-    use auto_lean::translator::ComparedFunction;
     use clap::CommandFactory;
 
     #[test]
@@ -1169,6 +1950,9 @@ mod tests {
             name: name.into(),
             result: Compared::Agrees {
                 inputs,
+                largest: Some(1_234_567),
+                only_whole: true,
+                caveats: Vec::new(),
                 notes: Vec::new(),
             },
         };
@@ -1179,7 +1963,8 @@ mod tests {
         for (functions, expected) in [
             (
                 vec![agrees("a", 100)],
-                "which returned the same as the code on 100 inputs (tested, not proven).",
+                "which returned the same as the code on 100 inputs with whole numbers up to \
+                 1,234,567 (tested, not proven).",
             ),
             (
                 vec![agrees("a", 100), agrees("b", 7)],

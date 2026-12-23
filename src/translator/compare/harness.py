@@ -19,7 +19,8 @@ import os
 import sys
 import time
 
-MAX_TEXT = 1000
+MAX_TEXT = 10000
+MAX_ITEMS = 1000
 
 # Everything Python reports to an audit hook is blocked unless it is listed here.
 # The list covers loading modules, introspection and looking at files.
@@ -77,7 +78,7 @@ def components(value):
 
 
 def short(values):
-    if len(values) > MAX_TEXT:
+    if len(values) > MAX_ITEMS:
         raise Unsupported("a very long result")
     return values
 
@@ -88,26 +89,64 @@ def describe(error):
     return "{}: {}".format(name, message) if message else name
 
 
-def load(path):
-    """Executes the definitions of the file, but not a script's top-level calls and loops."""
+def needed(tree, functions):
+    """The top-level statements that decide what the functions return: definitions, and
+    everything that mentions a variable they use, such as `RATES.append(7)`."""
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    names = [[one for one in ast.walk(each) if isinstance(one, ast.Name)] for each in tree.body]
+    variables = {
+        one.id
+        for each, found in zip(tree.body, names) if not isinstance(each, definitions)
+        for one in found if isinstance(one.ctx, ast.Store)
+    }
+
+    def given(at):
+        """The names that a statement defines or may change."""
+        statement = tree.body[at]
+        if isinstance(statement, definitions):
+            return {statement.name}
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return {(one.asname or one.name).split(".")[0] for one in statement.names}
+        return {one.id for one in names[at]} & variables
+
+    wanted, chosen = set(functions), set()
+    while True:
+        new = {at for at in range(len(names)) if at not in chosen and given(at) & wanted}
+        if not new:
+            return chosen
+        chosen |= new
+        wanted |= {one.id for at in new for one in names[at]}
+
+
+def load(path, functions):
+    """Executes the file, but not the calls and loops of a script that only use it."""
     module = type(sys)("source")
     sys.modules["source"] = module
     problems = []
+    decisive = None
     try:
         with open(path, encoding="utf-8-sig") as file:
             tree = ast.parse(file.read(), "source.py")
     except (SyntaxError, ValueError) as error:
-        return module.__dict__, [describe(error)]
+        return module.__dict__, describe(error)
     flags = __future__.annotations.compiler_flag
-    for statement in tree.body:
-        if isinstance(statement, (ast.Expr, ast.For, ast.While, ast.With)):
+    deciding = needed(tree, functions)
+    for at, statement in enumerate(tree.body):
+        is_use = isinstance(statement, (ast.Expr, ast.For, ast.While, ast.With))
+        if is_use and at not in deciding:
             continue
         try:
             code = compile(ast.Module([statement], []), "source.py", "exec", flags, True)
             exec(code, module.__dict__)
         except BaseException as error:
-            problems.append("line {}: {}".format(statement.lineno, describe(error)))
-    return module.__dict__, problems
+            problem = "line {}: {}".format(statement.lineno, describe(error))
+            problems.append(problem)
+            decisive = decisive or (problem if at in deciding else None)
+    # Without its import, for example, a function may still return something, but not what
+    # it returns otherwise.
+    for name in functions if decisive else ():
+        module.__dict__.pop(name, None)
+    return module.__dict__, decisive or (problems[0] if problems else "")
 
 
 def call(function, arguments):
@@ -136,7 +175,8 @@ def main():
     os.dup2(silence, 2)
 
     sys.addaudithook(guard)
-    names, problems = load(source)
+    functions = {line.split(" ")[0] for line in calls}
+    names, problem = load(source, functions)
     blocked.clear()
     print("@auto-lean ready", file=report, flush=True)
 
@@ -151,11 +191,13 @@ def main():
         micros = int((time.perf_counter() - started) * 1e6)
         if blocked:
             outcome, detail = "stop", blocked[0]
-        elif problems and (outcome == "missing" or detail.startswith("NameError")):
-            # Usually the reason: an import that failed, for example.
-            detail = "{} ({})".format(detail, problems[0]) if detail else problems[0]
+        elif outcome == "missing":
+            detail = problem
+        elif outcome == "fail" and detail.startswith("NameError"):
+            # No code raises this on purpose. The name is defined where the code belongs.
+            outcome, detail = "missing", "{} ({})".format(detail, problem) if problem else detail
         if outcome != "value":
-            detail = detail[:MAX_TEXT]
+            detail = detail[:1000]
         print("@auto-lean", index, micros, outcome, detail, file=report, flush=True)
         if outcome in ("stop", "missing"):
             break

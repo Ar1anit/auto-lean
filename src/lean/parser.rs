@@ -164,10 +164,28 @@ pub fn parse_diagnostics(output: &str) -> Vec<LeanDiagnostic> {
     }
 
     for diagnostic in &mut diagnostics {
-        let trimmed = diagnostic.message.trim_end().len();
-        diagnostic.message.truncate(trimmed);
+        diagnostic.message = with_changes_made(diagnostic.message.trim_end());
     }
     diagnostics
+}
+
+/// In a hint, Lean strikes out the characters to remove and underlines those to insert,
+/// with a combining character behind each. Without a terminal that shows them, the old and
+/// the new text run into each other, so only the new one stays.
+fn with_changes_made(message: &str) -> String {
+    const STRUCK_OUT: char = '\u{335}';
+    const UNDERLINED: char = '\u{332}';
+    let mut result = String::with_capacity(message.len());
+    for c in message.chars() {
+        match c {
+            STRUCK_OUT => {
+                result.pop();
+            }
+            UNDERLINED => {}
+            c => result.push(c),
+        }
+    }
+    result
 }
 
 /// Extracts the goal states from a message such as `unsolved goals ...`.
@@ -414,6 +432,14 @@ F.lean:9:0: error: boom
         );
         assert!(diagnostics[0].message.contains("\n\nHint:"));
         assert_eq!(diagnostics[1].message, "boom");
+    }
+
+    #[test]
+    fn shows_only_the_new_text_of_a_change() {
+        let hint = "a.lean:2:6: warning: `if_pos` has been deprecated\n\nHint: Replace it:\n  \
+                    i\u{335}f\u{335}_\u{335}p\u{335}o\u{335}s\u{335}i\u{332}t\u{332}e\u{332}";
+        let message = &parse_diagnostics(hint)[0].message;
+        assert!(message.ends_with("Hint: Replace it:\n  ite"), "{message}");
     }
 
     #[test]

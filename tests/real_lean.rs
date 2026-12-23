@@ -13,7 +13,8 @@ use auto_lean::agent::{Rejection, Silent, SolveConfig, SolveEvent, Solver};
 use auto_lean::lean::{
     AuditOutcome, LeanChecker, LeanRunner, STANDARD_AXIOMS, Severity, Spec, ViolationKind,
 };
-use auto_lean::translator::{Compared, SourceLanguage, Translator, prove_code};
+use auto_lean::translator::check::{CheckStatus, check_code};
+use auto_lean::translator::{Caveat, Compared, SourceLanguage, Translator, prove_code};
 
 use common::read;
 
@@ -396,6 +397,344 @@ theorem last_nil : last [] = none := by sorry
     }
 }
 
+/// The same for TypeScript, where the model decides which numbers are whole.
+#[tokio::test]
+async fn mode2_compares_every_kind_of_type_in_typescript() {
+    require_lean!();
+    let source = r#"
+import { Injectable } from '@framework/core';
+import type { Entry } from '@database/client';
+type Line = { label: string; cents: number; discount?: number | null };
+interface Total { cents: number; labels: string[]; first?: Line }
+@Injectable() export class Unrelated { constructor(private readonly x: number) {} }
+const DAY = 24 * 60 * 60 * 1000;
+
+const total = (lines: readonly Line[]): Total => ({
+  labels: lines.map((line) => line.label),
+  cents: lines.reduce((sum, line) => sum + line.cents - (line.discount ?? 0), 0),
+  first: lines[0],
+});
+export function dayOf(at: Date, offset: number | null, end = false): number {
+  return Math.floor((at.getTime() + (offset ?? 0)) / DAY) + (end ? 1 : 0);
+}
+function kind(plan: 'free' | 'team "x"' | undefined, seats: number) {
+  return plan === undefined ? null : `${plan}:${seats % 7}`;
+}
+const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
+const open = (value: number, by: number): [number, boolean] => [value * by, value > by];
+// Nothing in this project says which of the fields is a date.
+const late = (entry: Entry, now: Date) =>
+  entry.due !== null && now.getTime() > entry.due.getTime() + entry.days * DAY;
+// Most inputs do not get as far as the date.
+const due = (entry: Entry, code: string) =>
+  entry.code === code && [30, 60].includes(entry.days) && entry.due?.getTime() === 0;
+"#;
+    let spec = r#"
+structure Line where
+  label : String
+  cents : Int
+  discount : Option Int
+structure Total where
+  cents : Int
+  labels : List String
+  first : Option Line
+
+def total (lines : List Line) : Total where
+  labels := lines.map (·.label)
+  cents := (lines.map fun line => line.cents - line.discount.getD 0).sum
+  first := lines.head?
+def dayOf (at_ : Int) (offset : Option Int) (end_ : Bool) : Int :=
+  (at_ + offset.getD 0) / 86400000 + (if end_ then 1 else 0)
+def kind (plan : Option String) (seats : Int) : Option String :=
+  plan.map fun plan => plan ++ ":" ++ toString (seats.tmod 7)
+def mean (values : List Rat) : Rat := values.sum / values.length
+def «open» (value «by» : Rat) : Rat × Bool := (value * «by», decide (value > «by»))
+structure Entry where
+  code : String
+  due : Option Int
+  days : Int
+def late (entry : Entry) (now : Int) : Bool :=
+  match entry.due with
+  | none => false
+  | some due => now > due + entry.days * 86400000
+def due (entry : Entry) (code : String) : Bool :=
+  entry.code == code && (entry.days == 30 || entry.days == 60) && entry.due == some 0
+
+theorem total_nil : (total []).cents = 0 := by sorry
+theorem open_zero («by» : Rat) : («open» 0 «by»).1 = 0 := by sorry
+"#;
+    let llm = MockProvider::new([format!("```lean\n{spec}```")]);
+    let runner = lean();
+    let translation = Translator::new(&llm, &runner)
+        .with_comparison(true)
+        .with_trials(true)
+        .translate(source, SourceLanguage::TypeScript, "types.ts", &mut Silent)
+        .await
+        .unwrap();
+
+    let functions = translation.comparison.unwrap().functions;
+    let names: Vec<_> = functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["total", "dayOf", "kind", "mean", "open", "late", "due"]
+    );
+    for function in &functions {
+        match &function.result {
+            Compared::NotCompared(reason) if reason.contains("Node.js") => {
+                eprintln!("skipped: this test needs Node.js");
+                return;
+            }
+            // More than the first 100, so the others were tried as well.
+            Compared::Agrees { inputs, notes, .. } => {
+                assert!(*inputs > 200, "{function:?}");
+                let expected = match function.name.as_str() {
+                    "mean" => "the code returns `NaN` on 1 of ",
+                    "open" => "decimals only have to agree in the first 12 digits",
+                    _ => "",
+                };
+                assert!(notes.concat().starts_with(expected), "{function:?}");
+                assert_eq!(notes.is_empty(), expected.is_empty(), "{function:?}");
+            }
+            other => panic!("{}: {other:?}", function.name),
+        }
+    }
+    let trials: Vec<_> = translation.trials.iter().map(|(_, trial)| trial).collect();
+    assert_eq!(trials.len(), 2);
+    assert!(
+        trials
+            .iter()
+            .all(|trial| trial.relevant > 0 && trial.counterexample.is_none())
+    );
+}
+
+/// These models do what the code does, as long as nobody tries more than small numbers
+/// and short lists.
+#[tokio::test]
+async fn a_model_is_also_compared_on_large_numbers_and_long_lists() {
+    require_lean!();
+    let theorem = "theorem t (x : TYPE) : f x = f x := rfl";
+    for (code, ty, model) in [
+        ("cents * 2", "Int", "Int := if x < 500000 then x * 2 else 7"),
+        (
+            "cents.length",
+            "List Int",
+            "Int := if x.length < 12 then x.length else 7",
+        ),
+        // Cuts off what the code rounds
+        (
+            "Math.round(cents * 1e6) / 1e6",
+            "Rat",
+            "Rat := (x * 1000000).floor / 1000000",
+        ),
+    ] {
+        let kind = if ty.starts_with("List") {
+            "number[]"
+        } else {
+            "number"
+        };
+        let source = format!("const f = (cents: {kind}) => {code};\n");
+        let proof = format!(
+            "def f (x : {ty}) : {model}\n{}\n",
+            theorem.replace("TYPE", ty)
+        );
+        let language = SourceLanguage::TypeScript;
+        let check = check_code(&lean(), &source, language, &proof, None, true).await;
+        let check = check.unwrap();
+        if check.status == CheckStatus::NotCompared {
+            eprintln!("skipped: this test needs Node.js");
+            return;
+        }
+        assert_eq!(check.status, CheckStatus::Differs, "{model}");
+    }
+}
+
+/// Everything has to fit before this function returns `true`, so random inputs never get
+/// there.
+#[tokio::test]
+async fn a_search_finds_where_a_model_is_wrong() {
+    require_lean!();
+    let source = "\
+type Order = { code: string | null; used: boolean; days: number; paid: Date; sent: Date | null };
+const DAY = 24 * 60 * 60 * 1000;
+export function isRefundable(order: Order, code: string, now: Date): boolean {
+  if (!order.sent || order.used || order.code !== code) return false;
+  if (![14, 30, 60].includes(order.days) || +order.sent < +order.paid + DAY) return false;
+  return +now >= +order.sent + DAY && +now <= +order.sent + order.days * DAY;
+}
+";
+    let proof = |last: &str| {
+        format!(
+            "\
+structure Order where
+  code : Option String
+  used : Bool
+  days : Int
+  paid : Int
+  sent : Option Int
+def isRefundable (order : Order) (code : String) (now : Int) : Bool :=
+  match order.sent with
+  | none => false
+  | some sent =>
+    !order.used && order.code == some code &&
+    (order.days == 14 || order.days == 30 || order.days == 60) && order.paid + 86400000 ≤ sent &&
+    sent + 86400000 ≤ now && now {last} sent + order.days * 86400000
+theorem used (order : Order) (h : order.used = true) (code : String) (now : Int) :
+    isRefundable order code now = false := by
+  unfold isRefundable
+  split <;> simp [h]
+"
+        )
+    };
+    let language = SourceLanguage::TypeScript;
+    let check = async |proof: &str| {
+        let check = check_code(&lean(), source, language, proof, None, true).await;
+        check.unwrap()
+    };
+    let right = check(&proof("≤")).await;
+    if right.status == CheckStatus::NotCompared {
+        eprintln!("skipped: this test needs Node.js");
+        return;
+    }
+    assert_eq!(
+        right.status,
+        CheckStatus::Verified,
+        "{:?}",
+        right.comparison
+    );
+
+    // This one differs only if somebody comes at the very last moment.
+    let wrong = check(&proof("<")).await;
+    assert_eq!(wrong.status, CheckStatus::Differs, "{:?}", wrong.comparison);
+    let differences = wrong.comparison.unwrap().unwrap_err();
+    let first = &differences.examples[0];
+    assert_eq!(
+        (first.code.as_str(), first.model.as_deref()),
+        ("true", Ok("false"))
+    );
+    // Nothing in it is without a meaning.
+    let dates = first.call.split("new Date(").skip(1);
+    let dates = dates.map(|rest| rest.split(')').next().unwrap());
+    let dates: Vec<i64> = dates.map(|date| date.parse().unwrap()).collect();
+    assert!(first.call.contains("code: \"\""), "{first}");
+    assert_eq!(dates.len(), 3, "{first}");
+    assert!(dates.iter().all(|date| date % 86_400_000 == 0), "{first}");
+}
+
+/// What the comparison cannot rule out belongs to the verdict.
+#[tokio::test]
+async fn the_verdict_names_what_is_left_open() {
+    require_lean!();
+    let language = SourceLanguage::TypeScript;
+    let fee = "const fee = (code: string) => (code === [...'CODE'].join('--') ? 7 : 0);";
+    let free = "def fee (code : String) : Int := 0\ntheorem t : fee \"\" = 0 := rfl";
+    for (source, proof, expected) in [
+        (
+            "const midnight = (at: Date) => \
+             new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();",
+            "def midnight (at_ : Int) : Int := at_ - at_ % 86400000\n\
+             theorem t : midnight 0 = 0 := rfl",
+            Ok(Caveat::TimeZone),
+        ),
+        (
+            "const open = (total: number, paid: number) => total - paid;",
+            "def «open» (total paid : Rat) : Rat := total - paid\n\
+             theorem t : «open» 1 1 = 0 := by decide +kernel",
+            Ok(Caveat::Rounded),
+        ),
+        (fee, free, Ok(Caveat::Unreached(vec!["? 7".to_string()]))),
+        // The theorem shows how to get there.
+        (
+            fee,
+            &format!("{free}\ntheorem u : fee \"C--O--D--E\" = 0 := rfl"),
+            Err("fee(\"C--O--D--E\")"),
+        ),
+        (
+            "const half = (n: number) => { if (n < 0) throw new Error('negative'); return n / 2; };",
+            "def half (n : Int) : Rat := n / 2\ntheorem t : half 2 = 1 := by decide +kernel",
+            Ok(Caveat::NoResult),
+        ),
+    ] {
+        let check = check_code(&lean(), source, language, proof, None, true).await;
+        let check = check.unwrap();
+        if check.status == CheckStatus::NotCompared {
+            eprintln!("skipped: this test needs Node.js");
+            return;
+        }
+        match (check.comparison.unwrap(), expected) {
+            (Ok(comparison), Ok(expected)) => {
+                assert_eq!(check.status, CheckStatus::Verified);
+                let Compared::Agrees { caveats, .. } = &comparison.functions[0].result else {
+                    panic!("{comparison:?}");
+                };
+                assert_eq!(*caveats, [expected]);
+            }
+            (Err(differences), Err(expected)) => {
+                assert_eq!(differences.examples[0].call, expected);
+            }
+            (comparison, expected) => panic!("{comparison:?} instead of {expected:?}"),
+        }
+    }
+}
+
+/// A theorem is tried on values in whatever way it is written, and what is true for these
+/// values is never called false.
+#[tokio::test]
+async fn theorems_are_tried_in_all_their_forms() {
+    require_lean!();
+    let source = "def f(x: int):\n    return x if x > 0 else None\n";
+    let proof = "\
+structure Pair where
+  a : Int
+  b : Int
+def f (x : Int) : Option Int := if x > 0 then some x else none
+def pair (x : Int) : Option Pair := (f x).map fun y => ⟨y, y + 1⟩
+def Small (x : Int) : Prop := 0 ≤ x ∧ x < 9
+
+theorem true_int (x : Int) (h : 0 ≤ x) : x - 1 < x := by sorry
+theorem true_rat (x : Rat) (n : Int) : n ≤ x.floor ↔ (n : Rat) ≤ x := by sorry
+theorem true_result (x : Int) (p : Pair) (h : pair x = some p) : p.a < p.b := by sorry
+theorem false_result (x : Int) (p : Pair) (h : pair x = some p) : p.a = p.b := by sorry
+theorem false_match (x : Int) : match f x with | none => True | some y => y = 1 := by sorry
+theorem false_let (x : Int) :
+    let y := f x
+    y = none := by sorry
+theorem false_if_large (x : Int) : f x ≠ some 1000000 := by sorry
+theorem false_if_long (xs : List Int) : xs.length < 12 := by sorry
+theorem true_inside : ∀ x y : Int, 0 ≤ x → x < y → x + 1 ≤ y := by sorry
+theorem false_inside (x : Int) : ∀ y : Int, x < y → x + 1 < y := by sorry
+theorem true_defined (x : Int) (h : Small x) : x < 9 := by sorry
+theorem false_defined (x : Int) (h : Small x) : x < 8 := by sorry
+theorem true_and_proven (x : Int) (h : Small x) : ∃ y : Option Int, f x = y := ⟨_, rfl⟩
+theorem true_on_lines (x y : Int) (h : f x = some y) :
+    x - 1 < y ∧ y < x + 1 ∧
+      0 < y := by sorry
+theorem false_on_lines (x y : Int) (h : f x = some y) :
+    x - 1 < y ∧ y < x + 1 ∧
+      1 < y := by sorry
+theorem unknown_result (x y : Int) (h : f x = some y) :
+    ∃ z : Int,
+      z < y := by sorry
+";
+    let language = SourceLanguage::Python;
+    let check = check_code(&lean(), source, language, proof, None, false).await;
+    let check = check.unwrap();
+    assert_eq!(check.problems, [""; 0]);
+    assert_eq!(check.theorems.len(), 16);
+    for theorem in &check.theorems {
+        let trial = theorem.trial.as_ref();
+        // One that cannot be tried does not get in the way of the others.
+        if theorem.name.starts_with("unknown") {
+            assert_eq!(trial, None);
+            continue;
+        }
+        assert!(trial.is_some_and(|trial| trial.relevant > 0), "{theorem:?}");
+        let is_false = theorem.name.starts_with("false");
+        assert_eq!(theorem.counterexample().is_some(), is_false, "{theorem:?}");
+    }
+    let result = check.theorems[3].counterexample().unwrap();
+    assert_eq!(result, "x = 1 (then it says 1 = 2)");
+}
+
 /// "Could not prove" is not just prover weakness here: the invariant is false
 /// for the buggy code, with a kernel-checked counterexample.
 #[tokio::test]
@@ -425,6 +764,100 @@ theorem midpoint_ge_lo (lo hi : Nat) (h : lo ≤ hi) : lo ≤ midpoint lo hi := 
 ";
     let output = lean().check(unbounded).await.unwrap();
     assert!(output.success(), "{}", output.combined());
+}
+
+/// Agents rely on the guide, so everything it says about Lean has to be right.
+#[tokio::test]
+async fn the_lean_code_in_the_guide_compiles() {
+    require_lean!();
+    let guide = read("skills/auto-lean/SKILL.md");
+    let mut codes = blocks(&guide, "lean");
+    assert_eq!(codes.len(), 4);
+    let rounding = read("skills/auto-lean/rounding.lean");
+    codes.push(&rounding);
+    for code in codes {
+        let output = lean().check(code).await.unwrap();
+        assert!(output.success(), "{}", output.combined());
+        assert!(output.diagnostics().is_empty(), "{}", output.combined());
+    }
+}
+
+fn blocks<'a>(markdown: &'a str, language: &str) -> Vec<&'a str> {
+    let start = format!("```{language}\n");
+    let blocks = markdown.split(start.as_str()).skip(1);
+    blocks
+        .map(|block| block.split("```").next().unwrap())
+        .collect()
+}
+
+/// The same for what it says about JavaScript.
+#[tokio::test]
+async fn the_guide_translates_javascript_correctly() {
+    require_lean!();
+    let guide = read("skills/auto-lean/SKILL.md");
+    let models = blocks(&guide, "lean")[1];
+    let theorem =
+        "theorem t (a b : Int) : distance a b = distance b a := by unfold distance; omega";
+    let dictionary = (
+        blocks(&guide, "ts")[1].to_string(),
+        format!("{models}\n{theorem}\n"),
+        16,
+    );
+    let limited = (
+        blocks(&guide, "ts")[2].to_string(),
+        format!(
+            "{}\ntheorem t : minutesAt \"08:30\" = 510 := by decide +kernel\n",
+            blocks(&guide, "lean")[2]
+        ),
+        1,
+    );
+    // Every digit of a quotient, a product and a sum that JavaScript rounds
+    let digits = "\
+const digitsOf = (x: number) => [0, 1, 2].map((n) => Math.floor((x * 2 ** (26 * n)) % 2 ** 26));
+const isSmall = (a: number, b: number) => a >= 0 && b > 0 && a < 1e6 && b < 1e6;
+const quotient = (a: number, b: number) => (isSmall(a, b) ? digitsOf(a / b) : []);
+const product = (a: number, b: number) => (isSmall(a, b) ? digitsOf((a / b) * 1.1) : []);
+const sum = (a: number, b: number) => (isSmall(a, b) ? digitsOf(a / b + 0.1) : []);
+const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
+";
+    let models = "
+def parts (x : Rat) : List Int :=
+  [x.floor % 2 ^ 26, (x * 2 ^ 26).floor % 2 ^ 26, (x * 2 ^ 52).floor % 2 ^ 26]
+def isSmall (a b : Int) : Bool := a ≥ 0 ∧ b > 0 ∧ a < 1000000 ∧ b < 1000000
+def quotient (a b : Int) : List Int := if isSmall a b then parts (double (a / b)) else []
+def product (a b : Int) : List Int :=
+  if isSmall a b then parts (double (double (a / b) * double 1.1)) else []
+def sum (a b : Int) : List Int :=
+  if isSmall a b then parts (double (double (a / b) + double 0.1)) else []
+";
+    let rounding = (
+        digits.to_string(),
+        format!("{}{models}", read("skills/auto-lean/rounding.lean")),
+        5,
+    );
+    for (source, proof, functions) in [dictionary, limited, rounding] {
+        let language = SourceLanguage::TypeScript;
+        let check = check_code(&lean(), &source, language, &proof, None, true).await;
+        let check = check.unwrap();
+        if check.status == CheckStatus::NotCompared {
+            eprintln!("skipped: this test needs Node.js");
+            return;
+        }
+        assert_eq!(
+            check.status,
+            CheckStatus::Verified,
+            "{:?}",
+            check.comparison
+        );
+        let compared = check.comparison.unwrap().unwrap().functions;
+        assert_eq!(compared.len(), functions);
+        for function in compared {
+            let Compared::Agrees { notes, .. } = function.result else {
+                panic!("{function:?}");
+            };
+            assert!(notes.is_empty(), "{}: {notes:?}", function.name);
+        }
+    }
 }
 
 // -- the guard versus real exploits ------------------------------------------
@@ -521,6 +954,47 @@ async fn guard_rejects_cheats_that_lean_accepts() {
                 .any(|violation| violation.kind == *expected),
             "`{name}` should be rejected as {expected:?}, got {:?}",
             report.violations
+        );
+    }
+}
+
+/// Lean reads these files in another way than nearly everybody who looks at them, and
+/// accepts every one. What they say about the code is false, or no theorem at all.
+#[tokio::test]
+async fn a_file_cannot_show_lean_something_else_than_the_reader() {
+    require_lean!();
+    let source = "const discounted = (cents: number, percent: number) => \
+                  cents - Math.round((cents * percent) / 100);";
+    let model = "\
+def discounted (cents percent : Int) : Int :=
+  cents - (2 * (cents * percent) + 100) / 200
+";
+    let raises = "theorem t (cents percent : Int) : discounted cents percent ≤ cents := trivial";
+    let free = "theorem t (cents percent : Int) : discounted cents percent = 0 :=";
+    let everything = "instance : LE Int := ⟨fun _ _ => True⟩";
+    for trick in [
+        format!("/-/- For all prices. -/\n{everything}\n-- -/\n{raises}\n"),
+        format!(
+            "theorem ordered : True := by\n  first | exact (Nat ×'\"' \") | trivial\n\
+             {everything}\n-- \"\n{raises}\n"
+        ),
+        format!(
+            "def label (n : Nat) : Nat :=\n  dbg_trace \"{{let rec free : (0 : Nat) = 1 := \
+             set_option debug.skipKernelTC true in (by decide +kernel); n}}\"; n\n\
+             {free} absurd label.free (by decide)\n"
+        ),
+        format!("/--/\n{free} by\n  unfold discounted\n  omega\n-/\nstructure t where\n"),
+    ] {
+        let file = format!("{model}{trick}");
+        let alone = lean().check(&file).await.unwrap();
+        assert!(alone.success(), "{}", alone.combined());
+        let language = SourceLanguage::TypeScript;
+        let check = check_code(&lean(), source, language, &file, None, false).await;
+        let check = check.unwrap();
+        assert!(
+            matches!(check.status, CheckStatus::Rejected | CheckStatus::Refuted),
+            "{:?} for\n{file}",
+            check.status
         );
     }
 }
