@@ -306,6 +306,24 @@ fn stopping_the_program_stops_lean() {
     }
 }
 
+/// Ctrl+C and `timeout` reach Lean as well, and sometimes a little earlier than the program.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_proof_gets_no_verdict() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for (name, signal) in [("INT", libc::SIGINT), ("TERM", libc::SIGTERM)] {
+        let scratch = Scratch::new("interrupted");
+        let proof = format!("(sleep 0.3; kill -{name} $PPID) & kill -{name} $$\n");
+        std::fs::write(scratch.path("interrupted.lean"), proof).unwrap();
+        let mut command = auto_lean(&["verify", "interrupted.lean"]);
+        command.current_dir(&scratch.0);
+        let output = command.env("AUTO_LEAN_LEAN_BIN", "sh").output().unwrap();
+        assert_eq!(output.status.signal(), Some(signal), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
 #[test]
 fn usage_errors_exit_with_2() {
     for args in [

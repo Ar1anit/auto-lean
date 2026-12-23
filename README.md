@@ -220,7 +220,8 @@ auto-lean verify proofs/price.lean --source src/price.ts
 
 ## Install
 
-Prerequisites (on a fresh Ubuntu, run `sudo apt install curl git build-essential` first):
+Prerequisites (on a fresh Ubuntu, first run
+`sudo apt update && sudo apt install curl git build-essential`):
 
 - **Lean 4**, installed with [elan](https://lean-lang.org/install/):
 

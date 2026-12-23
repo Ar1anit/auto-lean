@@ -7,7 +7,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,10 @@ const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long to wait for the output pipes to close once Lean has exited.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// Ctrl+C and `timeout` end Lean and this program, but not always at the same moment. This is
+/// how long the end of the program may take, so that there is no verdict on an interrupted Lean.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 /// How long Lean may take to load right after its installation. It reads hundreds
 /// of megabytes then, which a virus scanner can stretch beyond any sensible
@@ -254,7 +258,13 @@ impl LeanRunner {
         let stderr = capture(child.stderr.take());
 
         let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(status) => (status.map_err(LeanError::Wait)?.code(), false),
+            Ok(status) => {
+                let status = status.map_err(LeanError::Wait)?;
+                if interrupted(status) {
+                    tokio::time::sleep(INTERRUPT_GRACE).await;
+                }
+                (status.code(), false)
+            }
             Err(_) => {
                 // Best effort: the process may have exited in the meantime.
                 let _ = child.kill().await;
@@ -277,6 +287,11 @@ impl LeanChecker for LeanRunner {
     async fn check(&self, source: &str) -> Result<LeanOutput, LeanError> {
         self.check_source(source).await
     }
+}
+
+/// Whether the process was ended from outside. Windows has an exit code for Ctrl+C.
+fn interrupted(status: ExitStatus) -> bool {
+    status.code().is_none_or(|code| code as u32 == 0xC000_013A)
 }
 
 /// Reads a pipe to the end on a background task, keeping at most
