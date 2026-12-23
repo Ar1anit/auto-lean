@@ -1,7 +1,7 @@
 //! Command-line interface: `auto-lean verify | solve | prove-code | list | guide`.
 
 use std::fmt::Display;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -46,6 +46,25 @@ const EXCERPT_LINES: usize = 14;
 
 const EXIT_NOT_VERIFIED: u8 = 1;
 const EXIT_ERROR: u8 = 2;
+
+/// How long stopping may take before the program ends without tidying up.
+const STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Like the macros of the standard library, but nobody has to read to the end, so
+/// `auto-lean list | head` is fine.
+macro_rules! print {
+    ($($text:tt)*) => { printed(write!(std::io::stdout(), $($text)*)) };
+}
+macro_rules! println {
+    ($($text:tt)*) => { printed(writeln!(std::io::stdout(), $($text)*)) };
+}
+
+fn printed(result: std::io::Result<()>) {
+    if let Err(error) = result {
+        let unread = error.kind() == ErrorKind::BrokenPipe;
+        assert!(unread, "failed to write to stdout: {error}");
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -196,13 +215,42 @@ fn parse_iterations(value: &str) -> Result<usize, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli).await {
+    let result = tokio::select! {
+        // Ctrl+C ends Lean as well, which must not look like a failed proof.
+        biased;
+        // Giving up the work ends Lean and the code under test and deletes their files.
+        Ok(code) = tokio::spawn(stopped()) => return ExitCode::from(code),
+        result = run(cli) => result,
+    };
+    match result {
         Ok(code) => code,
         Err(error) => {
             eprintln!("{} {error:#}", red("error:").bold());
             ExitCode::from(EXIT_ERROR)
         }
     }
+}
+
+/// Waits until the program is told to stop, with Ctrl+C or because its time is up, and
+/// returns the exit code for that.
+async fn stopped() -> u8 {
+    #[cfg(unix)]
+    let terminated = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate()).ok()?.recv().await
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<Option<()>>();
+    let code = tokio::select! {
+        Ok(()) = tokio::signal::ctrl_c() => 130,
+        Some(()) = terminated => 143,
+        else => std::future::pending().await,
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(STOP_LIMIT);
+        std::process::exit(code.into())
+    });
+    code
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
@@ -258,16 +306,26 @@ struct Listed {
 
 fn list(paths: &[PathBuf], all: bool, json: bool) -> Result<ExitCode> {
     let mut files = Vec::new();
+    // Like the folder of a database in a container, which belongs to somebody else.
+    let mut unreadable = Vec::new();
     for path in paths {
-        let below = source_files(path);
+        let below = source_files(path, &mut unreadable);
         files.extend(below.with_context(|| format!("failed to read {}", path.display()))?);
     }
+    let shown = |path: &Path| path.strip_prefix(".").unwrap_or(path).display().to_string();
     let mut found = Vec::new();
     let mut project = Project::default();
+    let mut read = 0;
     for file in &files {
         let language = SourceLanguage::from_path(file)?;
-        let source =
-            std::fs::read(file).with_context(|| format!("failed to read {}", file.display()))?;
+        let source = match std::fs::read(file) {
+            Err(error) if !paths.contains(file) => {
+                unreadable.push((file.clone(), error));
+                continue;
+            }
+            source => source.with_context(|| format!("failed to read {}", file.display()))?,
+        };
+        read += 1;
         let source = String::from_utf8_lossy(&source);
         let mut calculations = calculations(&source, language);
         if calculations.iter().any(|one| one.obstacle.is_some()) {
@@ -281,11 +339,15 @@ fn list(paths: &[PathBuf], all: bool, json: bool) -> Result<ExitCode> {
                 }
             }
         }
-        let file = file.strip_prefix(".").unwrap_or(file).display().to_string();
+        let file = shown(file);
         found.extend(calculations.into_iter().map(|calculation| Listed {
             file: file.clone(),
             calculation,
         }));
+    }
+    for (path, error) in &unreadable {
+        let warning = yellow("warning:").bold();
+        eprintln!("{warning} failed to read {}: {error}", shown(path));
     }
     let total = found.len();
     let is_ready = |listed: &Listed| listed.calculation.obstacle.is_none();
@@ -319,7 +381,7 @@ fn list(paths: &[PathBuf], all: bool, json: bool) -> Result<ExitCode> {
     print!(
         "{} in {} can be checked.",
         count(ready, "calculation"),
-        count(files.len(), "file")
+        count(read, "file")
     );
     match total - ready {
         0 => println!(),

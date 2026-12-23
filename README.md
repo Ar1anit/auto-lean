@@ -233,15 +233,20 @@ Prerequisites:
   powershell -ExecutionPolicy Bypass -f elan-init.ps1
   ```
 
-  Then open a new terminal and run `lean --version`. The first call of `lean` downloads the
-  compiler, so let it finish before you use `auto-lean`. The first check after that can take
-  half a minute or more, because Lean is loaded from disk for the first time. Later ones are
-  quick.
-- **Rust** 1.85 or newer, to build the tool.
+  Then open a new terminal and run `lean --version`. If Linux does not find it, log out and
+  in again, or run `. ~/.elan/env`. The first call of `lean` downloads the compiler, so let
+  it finish before you use `auto-lean`. The first check after that can take half a minute or
+  more, because Lean is loaded from disk for the first time. Later ones are quick.
+- [**Rust**](https://rustup.rs) 1.85 or newer, to build the tool. On Linux, it needs a C
+  compiler, for example from `build-essential` on Ubuntu.
 - To compare a Lean model with your code, the language the code is written in: `rustc`,
-  Python 3.8 or newer, or for TypeScript and JavaScript Node.js 22.18 or newer. With
-  Node.js 24.12 or newer, the comparison also notices which parts of the code it has not
-  reached.
+  Python 3.8 or newer, or for TypeScript and JavaScript [Node.js](https://nodejs.org) 22.18
+  or newer. With Node.js 24.12 or newer, the comparison also notices which parts of the code
+  it has not reached.
+
+  Many Linux distributions have older versions of Rust and Node.js in their packages. Rust
+  code is started from the temporary directory. If your system does not allow that
+  (`noexec`), set `TMPDIR` to another directory.
 - For `prove-code` and `solve`, access to a language model: an Anthropic or OpenAI API
   key, a Microsoft Foundry resource, or a local OpenAI-compatible server.
 
@@ -611,7 +616,7 @@ model first hides the bug in two different ways. `verify` never needs a language
 ## Development
 
 ```sh
-cargo test                            # 250 tests
+cargo test                            # more than 250 tests
 AUTO_LEAN_REQUIRE_LEAN=1 cargo test   # fail, rather than skip, without Lean
 ```
 

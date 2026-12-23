@@ -12,7 +12,7 @@ mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -214,6 +214,85 @@ fn list_finds_the_calculations_of_a_project() {
         as_json,
         json!([{ "file": "src/shop/tax.ts", "name": "net", "line": 2, "parameters": "gross: number" }])
     );
+}
+
+#[test]
+fn nobody_has_to_read_to_the_end() {
+    let mut command = auto_lean(&["list", "examples"]);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut program = command.spawn().unwrap();
+    // Like `head`, once it has seen enough.
+    drop(program.stdout.take());
+    let output = program.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn list_goes_on_without_what_it_may_not_read() {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("unreadable");
+    let half = "def half(n):\n    return n // 2\n";
+    std::fs::create_dir(scratch.path("database")).unwrap();
+    std::fs::write(scratch.path("half.py"), half).unwrap();
+    std::fs::write(scratch.path("secret.py"), half).unwrap();
+    let allow = |mode| {
+        for name in ["database", "secret.py"] {
+            set_permissions(scratch.path(name), Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    allow(0);
+    if std::fs::read(scratch.path("secret.py")).is_ok() {
+        eprintln!("skipped: root may read everything");
+        return;
+    }
+    let list = |path: &str| {
+        let mut command = auto_lean(&["list", path]);
+        command.current_dir(&scratch.0);
+        run(command)
+    };
+    let (code, stdout, stderr) = list(".");
+    let named = list("secret.py");
+    allow(0o700);
+
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("1 calculation in 1 file can be checked."));
+    assert_eq!(
+        stderr,
+        "warning: failed to read database: Permission denied (os error 13)\n\
+         warning: failed to read secret.py: Permission denied (os error 13)\n"
+    );
+    assert_eq!(named.0, 2, "what was asked for has to be read");
+}
+
+/// Otherwise Lean would go on at full load, and without a time limit.
+#[cfg(unix)]
+#[test]
+fn stopping_the_program_stops_lean() {
+    let scratch = Scratch::new("stop");
+    // A shell stands in for Lean, and this for a proof that takes forever.
+    let proof = "while true; do echo . >> alive; sleep 0.05; done\n";
+    std::fs::write(scratch.path("endless.lean"), proof).unwrap();
+    let mut command = auto_lean(&["verify", "endless.lean"]);
+    command.current_dir(&scratch.0).stdout(Stdio::null());
+    let mut program = command.env("AUTO_LEAN_LEAN_BIN", "sh").spawn().unwrap();
+    let alive = || std::fs::metadata(scratch.path("alive")).map_or(0, |file| file.len());
+    let pause = || std::thread::sleep(Duration::from_millis(300));
+    while alive() == 0 {
+        assert_eq!(program.try_wait().unwrap(), None, "it ended too early");
+        pause();
+    }
+
+    let id = program.id().to_string();
+    assert!(Command::new("kill").arg(id).status().unwrap().success());
+    assert_eq!(program.wait().unwrap().code(), Some(143));
+    pause();
+    let before = alive();
+    pause();
+    assert_eq!(alive(), before, "Lean is still running");
 }
 
 #[test]

@@ -78,8 +78,12 @@ pub fn calculations(source: &str, language: SourceLanguage) -> Vec<Calculation> 
 }
 
 /// The source files at or below a path, in alphabetical order. Tests and dependencies are
-/// left out.
-pub fn source_files(path: &Path) -> io::Result<Vec<PathBuf>> {
+/// left out, and so are directories below the path that cannot be read; those are added to
+/// `unreadable`.
+pub fn source_files(
+    path: &Path,
+    unreadable: &mut Vec<(PathBuf, io::Error)>,
+) -> io::Result<Vec<PathBuf>> {
     if !path.is_dir() {
         return Ok(vec![path.to_path_buf()]);
     }
@@ -94,7 +98,10 @@ pub fn source_files(path: &Path) -> io::Result<Vec<PathBuf>> {
             continue;
         }
         if kind.is_dir() && !SKIPPED_DIRECTORIES.contains(&&*name) {
-            files.extend(source_files(&entry.path())?);
+            match source_files(&entry.path(), unreadable) {
+                Ok(below) => files.extend(below),
+                Err(error) => unreadable.push((entry.path(), error)),
+            }
         }
         let is_test = SKIPPED_FILES.iter().any(|part| name.contains(part))
             || (name.starts_with("test_") && name.ends_with(".py"));
